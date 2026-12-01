@@ -62,7 +62,7 @@
 (defc %set-islands "parse_options_set_islands_ok" sb-alien:void (o sb-sys:system-area-pointer) (v sb-alien:int))
 (defc %set-max-time "parse_options_set_max_parse_time" sb-alien:void (o sb-sys:system-area-pointer) (v sb-alien:int))
 (defc %set-linkage-limit "parse_options_set_linkage_limit" sb-alien:void (o sb-sys:system-area-pointer) (v sb-alien:int))
-(defc %timer-expired "parse_options_timer_expired" sb-alien:int (o sb-sys:system-area-pointer))
+(defc %timer-expired "parse_options_timer_expired" sb-alien:unsigned-char (o sb-sys:system-area-pointer))
 (defc %sentence-create "sentence_create" sb-sys:system-area-pointer (s utf8) (d sb-sys:system-area-pointer))
 (defc %sentence-parse "sentence_parse" sb-alien:int (s sb-sys:system-area-pointer) (o sb-sys:system-area-pointer))
 (defc %sentence-delete "sentence_delete" sb-alien:void (s sb-sys:system-area-pointer))

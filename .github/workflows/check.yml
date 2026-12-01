@@ -34,4 +34,4 @@ jobs:
       - name: Build and test native Windows SBCL
         run: |
           sbcl --version
-          make CC=gcc check
+          make CC=gcc -k check

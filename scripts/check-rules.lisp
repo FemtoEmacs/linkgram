@@ -52,6 +52,14 @@
                 ((string= line end) (unless inside (error "Unmatched rule end")) (setf inside nil))
                 ((not inside) (write-line line out))))))
     (when (or inside (zerop regions)) (error "Missing/unbalanced regions for ~A" name))))
+(defun native-rule-temp-path (path)
+  #+win32
+  (let* ((p (sb-ext:run-program "cygpath" (list "-m" path) :search t :output :stream))
+         (native (read-line (sb-ext:process-output p))))
+    (unwind-protect
+         (progn (unless (zerop (sb-ext:process-exit-code p)) (error "cygpath failed")) native)
+      (sb-ext:process-close p)))
+  #-win32 path)
 (defun rule-command (program args &optional directory)
   (let ((p (sb-ext:run-program program args :search t :output t :error t :directory directory)))
     (unless (zerop (sb-ext:process-exit-code p)) (error "Command failed: ~A" program))))
@@ -65,7 +73,7 @@
           (let* ((rule (read-rule file)) (name (string-downcase (symbol-name (second rule))))
                  (process (sb-ext:run-program "mktemp" '("-d" "/tmp/linkgram-rules.XXXXXX")
                                              :search t :output :stream))
-                 (temp (read-line (sb-ext:process-output process)))
+                 (temp (native-rule-temp-path (read-line (sb-ext:process-output process))))
                  (data (concatenate 'string temp "/data/")))
             (sb-ext:process-close process)
             (unwind-protect
