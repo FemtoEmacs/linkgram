@@ -198,8 +198,8 @@ and rule tests at translation milestone 6.")
   "The program build/linkgram-rasp: sentences on standard input, one a line;
 their analyses on standard output, in RASP's form.  With --version, the
 version line alone (Chezweb shows it when it turns Link Grammar on)."
-  (let ((in (sb-sys:make-fd-stream 0 :input t :external-format :utf-8 :buffering :full))
-        (out (sb-sys:make-fd-stream 1 :output t :external-format :utf-8 :buffering :full)))
+  (let ((in #+win32 *standard-input* #-win32 (sb-sys:make-fd-stream 0 :input t :external-format :utf-8 :buffering :full))
+        (out #+win32 *standard-output* #-win32 (sb-sys:make-fd-stream 1 :output t :external-format :utf-8 :buffering :full)))
     (when (member "--version" (rest sb-ext:*posix-argv*) :test #'string=)
       (write-line (version-line) out)
       (finish-output out)

@@ -13,7 +13,7 @@
 (let ((seconds (second sb-ext:*posix-argv*)))
   (when seconds (setf *max-parse-seconds* (parse-integer seconds))))
 (open-dictionary)
-(let ((in (sb-sys:make-fd-stream 0 :input t :external-format :utf-8 :buffering :full)))
+(let ((in #+win32 *standard-input* #-win32 (sb-sys:make-fd-stream 0 :input t :external-format :utf-8 :buffering :full)))
   (loop for line = (read-line in nil nil)
         while line
         do (format t "~D~%" (verdict line))

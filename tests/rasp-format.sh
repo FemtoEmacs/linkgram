@@ -30,6 +30,14 @@ else
     printf '%s\n' "$out"
     exit 1
 fi
+out=$(printf 'The café cats ran.\n' | build/linkgram-rasp | tr -d '\r')
+if printf '%s\n' "$out" | grep -qF '|café|'; then
+    echo 'linkgram-rasp: UTF-8 stdin/stdout: ok'
+else
+    echo 'linkgram-rasp: FAIL UTF-8 stdin/stdout'
+    printf '%s\n' "$out"
+    exit 1
+fi
 version=$(build/linkgram-rasp --version | tr -d '\r')
 if [ "$version" = "Link Grammar $(cat VERSION) (linkgram, from Link Grammar 5.13.2)" ]; then
     echo "linkgram-rasp --version: $version"
