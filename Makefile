@@ -28,9 +28,10 @@ UNAME := $(shell uname -s)
 ifneq ($(filter MINGW% MSYS%,$(UNAME)),)
   LIB = build/liblinkgram.dll
   SHARED = -shared
-  LOCALE = -DHAVE_TRE_REGEX_H=1
+  LOCALE =
   REGEX_FLAGS = -DHAVE_TRE_REGEX_H=1
   PLATFORM_LIBS = -ltre
+  ALLOCATION_FLAGS = -DHAVE_ALLOCA=1
 else ifeq ($(UNAME),Darwin)
   LIB = build/liblinkgram.dylib
   SHARED = -dynamiclib -install_name @rpath/liblinkgram.dylib
@@ -42,10 +43,11 @@ else
 endif
 
 REGEX_FLAGS ?= -DHAVE_REGEX_H=1
+ALLOCATION_FLAGS ?= -DHAVE_ALIGNED_ALLOC=1 -DHAVE_POSIX_MEMALIGN=1 -DHAVE_ALLOCA_H=1 -DHAVE_ALLOCA=1
 CFLAGS ?= -O2
 LG_CFLAGS = -fPIC -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE $(LOCALE) \
   $(REGEX_FLAGS) -DHAVE_STRNDUP=1 -DHAVE_STRTOK_R=1 -DHAVE_ASPRINTF=1 \
-  -DHAVE_ALIGNED_ALLOC=1 -DHAVE_POSIX_MEMALIGN=1 -DHAVE_ALLOCA_H=1 -DHAVE_ALLOCA=1 \
+  $(ALLOCATION_FLAGS) \
   -Drand_r=lg_rand_r -DTLS=_Thread_local -DHAVE_PTHREAD=1 -DDICTIONARY_DIR=\"/nonexistent\" \
   -DPACKAGE_VERSION=\"5.13.2\" -DVERSION=\"5.13.2\" -Ic/link-grammar -Ic
 
