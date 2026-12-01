@@ -7,7 +7,7 @@
 # 3): its leaves are WORD:N_TAG too, without the marks of a guess; and one
 # with parentheses, which the tree writes { }: its leaves are ( and ).
 set -e
-out=$(printf 'These tools help me write.\n\nSequencing destroys the cell, making this comparison impossible.\nThe cat is on the mat.\n' | build/linkgram-rasp 2>/dev/null)
+out=$(printf 'These tools help me write.\n\nSequencing destroys the cell, making this comparison impossible.\nThe cat is on the mat.\n' | build/linkgram-rasp | tr -d '\r')
 n=$(printf '%s\n' "$out" | grep -c ' ; ()$')
 trees=$(printf '%s\n' "$out" | grep -c '^tree-rasp: 1$')
 grs=$(printf '%s\n' "$out" | grep -c '^gr-list: 1$')
@@ -20,7 +20,7 @@ else
     printf '%s\n' "$out"
     exit 1
 fi
-out=$(printf 'The glycoproteins rapidly suppressed 2,500 proinflammatory BRCA1-positive cells.\nThe cats (2,500 of them) ran.\n' | build/linkgram-rasp 2>/dev/null)
+out=$(printf 'The glycoproteins rapidly suppressed 2,500 proinflammatory BRCA1-positive cells.\nThe cats (2,500 of them) ran.\n' | build/linkgram-rasp | tr -d '\r')
 leaves=$(printf '%s\n' "$out" | grep '^(|S|' | grep -c '|BRCA1-positive:6_x|.*|cells:7_n|\||(:2_x| .*|):6_x|' || true)
 marks=$(printf '%s\n' "$out" | grep -c '[{}]\|[[]!' || true)
 if [ "$leaves" = 2 ] && [ "$marks" = 0 ]; then
@@ -30,7 +30,7 @@ else
     printf '%s\n' "$out"
     exit 1
 fi
-version=$(build/linkgram-rasp --version)
+version=$(build/linkgram-rasp --version | tr -d '\r')
 if [ "$version" = "Link Grammar $(cat VERSION) (linkgram, from Link Grammar 5.13.2)" ]; then
     echo "linkgram-rasp --version: $version"
 else

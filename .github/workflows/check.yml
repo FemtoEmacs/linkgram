@@ -34,4 +34,6 @@ jobs:
       - name: Build and test native Windows SBCL
         run: |
           sbcl --version
+          make CC=gcc
+          printf 'The cats ran.\n' | build/linkgram-rasp
           make CC=gcc -k check
