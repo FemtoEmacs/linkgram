@@ -1,0 +1,8 @@
+# built by make
+build/
+*.fasl
+# written for git/gitcommit.sh, not part of the repository
+git/next-commit.txt
+# backups of edited files
+bkp/
+.DS_Store

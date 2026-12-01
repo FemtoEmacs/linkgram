@@ -1,0 +1,3713 @@
+/*************************************************************************/
+/* Copyright (c) 2004                                                    */
+/* Daniel Sleator, David Temperley, and John Lafferty                    */
+/* Copyright (c) 2009, 2012-2014 Linas Vepstas                           */
+/* Copyright (c) 2014 Amir Plivatsky                                     */
+/* All rights reserved                                                   */
+/*                                                                       */
+/* Use of the link grammar parsing system is subject to the terms of the */
+/* license set forth in the LICENSE file included with this software.    */
+/* This license allows free redistribution and use in source and binary  */
+/* forms, with or without modification, subject to certain conditions.   */
+/*                                                                       */
+/*************************************************************************/
+
+#ifndef _WIN32
+#include <langinfo.h>
+#endif
+#include <limits.h>
+
+#include "anysplit.h"
+#include "api-structures.h"
+#include "dict-common/dict-affix.h"
+#include "dict-common/dict-api.h"
+#include "dict-common/dict-common.h"
+#include "dict-common/dict-defines.h" // for RIGHT_WALL_WORD
+#include "dict-common/dict-utils.h"
+#include "dict-common/regex-morph.h"
+#include "error.h"
+#include "print/print-util.h"
+#include "spellcheck.h"
+#include "string-set.h"
+#include "tokenize.h"
+#include "tok-structures.h"
+#include "utilities.h"
+#include "wordgraph.h"
+#include "word-structures.h"
+
+/* L-1.5: algorithms live in SBCL; C owns the parser's storage. */
+typedef Gword *(*lg_issue_fn)(Sentence, Gword *, const char *, int, const char *const *, int, const char *const *, int, const char *const *);
+typedef int (*lg_flatten_fn)(Sentence);
+static lg_issue_fn lisp_issue;
+static lg_flatten_fn lisp_flatten;
+link_public_api(void) lg_set_wordgraph_callbacks(lg_issue_fn, lg_flatten_fn);
+void lg_set_wordgraph_callbacks(lg_issue_fn issue, lg_flatten_fn flatten)
+{ lisp_issue = issue; lisp_flatten = flatten; }
+
+#define MAX_STRIP 10
+#define MAX_STRIP_ALT 5
+#define SYNTHETIC_SENTENCE_MARK '>' /* A marking of a synthetic sentence. */
+#define D_SW 6                      /* debug level for word splits */
+#define D_UN 6                      /* debug level for units/punct */
+
+typedef const char *stripped_t[MAX_STRIP];
+
+/* These are no longer in use, but are read from the 4.0.affix file */
+/* I've left these here, as an example of what to expect. */
+/*static char * strip_left[] = {"(", "$", "``", NULL}; */
+/*static char * strip_right[] = {")", "%", ",", ".", ":", ";", "?", "!", "''", "'", "'s", NULL};*/
+/*const char* qs = "\"«»《》【】『』`„“"; */
+
+#define ENTITY_MARKER   "<marker-entity>"
+#define COMMON_ENTITY_MARKER   "<marker-common-entity>"
+#define REPLACEMENT_MARK "~" /* a mark for a replacement word */
+
+/* Dictionary capitalization handling */
+#define CAP1st "<1stCAP>" /* Next word is capitalized */
+#define CAPnon "<nonCAP>" /* Next word the lc version of a capitalized word */
+
+
+/**
+ * is_common_entity - Return true if word is a common noun or adjective
+ * Common nouns and adjectives are typically used in corporate entity
+ * names -- e.g. "Sun State Bank" -- "sun", "state" and "bank" are all
+ * common nouns.
+ */
+static bool is_common_entity(Dictionary dict, const char * str)
+{
+	if (word_contains(dict, str, COMMON_ENTITY_MARKER) == 1)
+		return true;
+	return false;
+}
+
+static bool is_entity(Dictionary dict, const char * str)
+{
+	const char * regex_name;
+	if (word_contains(dict, str, ENTITY_MARKER) == 1)
+		return true;
+	regex_name = match_regex(dict->regex_root, str);
+	if (NULL == regex_name) return false;
+	return word_contains(dict, regex_name, ENTITY_MARKER);
+}
+
+#if defined HAVE_HUNSPELL || defined HAVE_ASPELL
+/**
+ * Return true if word is a proper name.
+ * XXX This is a cheap hack that works only in English, and is
+ * broken for German!  We need to replace this with something
+ * language-specific.
+ *
+ * Basically, if word starts with upper-case latter, we assume
+ * its a proper name, and that's that.
+ */
+static bool is_proper_name(const char * word, locale_t dict_locale)
+{
+	return is_utf8_upper(word, dict_locale);
+}
+
+/**
+ * Returns true if the word contains digits.
+ */
+static bool contains_digits(const char * s, locale_t dict_locale)
+{
+	mbstate_t mbs;
+	int nb = 1;
+	wchar_t c;
+
+	memset(&mbs, 0, sizeof(mbs));
+	while ((*s != 0) && (0 < nb))
+	{
+		nb = mbrtowc(&c, s, MB_CUR_MAX, &mbs);
+		if (nb < 0) return false;
+		if (iswdigit_l(c, dict_locale)) return true;
+		s += nb;
+	}
+	return false;
+}
+#endif /* defined HAVE_HUNSPELL || defined HAVE_ASPELL */
+
+/**
+ * Find if a string is equal to a character in afdict class afdict_classnum.
+ * The parameter afdict_classnum is one of the following affix classes:
+ * AFDICT_BULLETS - anything that can be construed to be a bullet.
+ * AFDICT_QUOTES  - anything that can be construed to be a quotation mark.
+ *
+ * Return TRUE if the character is in afdict_classnum.
+ */
+
+/**
+ * Search in s the first character from utf-8 string xc.
+ */
+static const char *utf8_str1chr(const char *s, const char *xc)
+{
+	int len = utf8_charlen(xc);
+	if (len < 0) return NULL; /* Invalid UTF-8 */
+	char *xc1 = strndupa(xc, len);
+
+	return strstr(s, xc1);
+}
+
+static bool in_afdict_class(Dictionary dict, afdict_classnum cn, const char *s)
+{
+	if (0 == AFCLASS(dict->affix_table, cn)->length) return false;
+	const char *classchars = AFCLASS(dict->affix_table, cn)->string[0];
+
+	return NULL != utf8_str1chr(classchars, s);
+}
+
+/**
+ * Return TRUE if the character is white-space
+ */
+static bool is_space(wchar_t wc, locale_t dict_locale)
+{
+	if (iswspace_l(wc, dict_locale)) return true;
+
+	/* 0xc2 a0 is U+00A0  NO-BREAK SPACE */
+	/* For some reason, iswspace doesn't get this */
+	if (0xa0 == wc) return true;
+
+	/* iswspace seems to use somewhat different rules than what we want,
+	 * so over-ride special cases in the U+2000 to U+206F range.  */
+	if (0x2000 <= wc && wc <= 0x200d) return true; /* Assorted spaces */
+	if (0x2028 == wc) return true;  /* LINE SEPARATOR */
+	if (0x2029 == wc) return true;  /* PARAGRAPH SEPARATOR */
+
+	/* 0xe2 80 af is U+202F NARROW NO-BREAK SPACE */
+	if (0x202f == wc) return true;
+	if (0x205f == wc) return true; /* MEDIUM MATHEMATICAL SPACE */
+	if (0x2060 == wc) return true; /* WORD JOINER */
+
+	return false;
+}
+
+static void gwordqueue_add(const Sentence sent, Gword *const word)
+{
+	word_queue_t *wq_element = malloc(sizeof(word_queue_t));
+
+	assert((NULL == sent->word_queue) == (NULL == sent->word_queue_last),
+	   "Inconsistent word queue pointers");
+
+	if (NULL == sent->word_queue)
+		sent->word_queue = wq_element;
+	else
+		sent->word_queue_last->next = wq_element;
+
+	wq_element->word = word;
+	wq_element->next = NULL;
+	sent->word_queue_last = wq_element;
+
+}
+
+/**
+ * Update the label of the word (for debug).
+ * The word label marks which part(s) of the program issued the word.
+ * This label accumulated if several parts touch the same word.
+ */
+static void word_label(Sentence sent, Gword *w, const char *op,
+                       const char *label)
+{
+	const size_t s = (NULL == w->label) ? 0 : strlen(w->label);
+	char *new_label = alloca(s + strlen(label) + 1 + 2 + 1); /* len+op+()+NUL */
+
+	if (0 != s)
+		strcpy(new_label, w->label);
+	else
+		new_label[0] = '\0';
+
+	if (NULL == op)
+		strcat(new_label, "(");
+	else if ('\0' != new_label[0])
+		strcat(new_label, op);
+	strcat(new_label, label);
+	if (NULL == op) strcat(new_label, ")");
+	w->label = string_set_add(new_label, sent->string_set);
+}
+
+#ifdef CHECK_DUPLICATE_ALTS // Not defined - apparently not a problem by now
+#define D_WSAA 9
+/**
+ * Disallow unsplit_word alternatives with the same subword string path.
+ * (I.e. we are talking about preventing Wordgraph paths consisting of the same
+ * word strings in the same order, not consisting of same graph nodes.)
+ *
+ * The first subword of the candidate alternative is checked against the first
+ * subword of all the existing alternatives of the unsplit_word (this allows the
+ * first alternative unconditionally).
+ *
+ * Parameters:
+ * - unsplit_word: the unsplit_word that shouldn't have redundant paths.
+ * - altword0: the first word of the candidate alternative.
+ * Return true if the alternative is redundant, false if it is fine.
+ *
+ * Assumptions and heuristics:
+ *
+ * - This function is invoked only for subwords that we try to split in every
+ *   possible combination, i.e. LR-split. It is not invoked for morpheme
+ *   splits, because then an identical first subword may be valid due to
+ *   a different way of performing the splits.
+ *
+ * - If the first subword of the checked candidate alternative is the same as an
+ *   already existing alternative, it means the candidate alternative is
+ *   redundant. This is because we are going to generate all the subword
+ *   combinations for the other subwords, a thing that would generate an
+ *   identical Wordgraph sub-path otherwise. So the alternative is disallowed.
+ *
+ * - The previous step may allow an unknown first subword to not split further
+ *   to a known word plus punctuation, a thing that will leave an unwanted
+ *   unknown word in the Wordgraph. To prevent this we also check if an existing
+ *   first subword is a prefix of the first (unknown) subword of the candidate
+ *   alternative. If it is, it means that a future split would be prevented by
+ *   the previous step.
+ *
+ * Examples (the words and alternatives are shown in () for clarity):
+ *
+ * 1. An input word ('50s,) splits to (' 50s,). An additional split of this
+ * input word to ('50s ,) would be prevented if '50s was not a known word, as
+ * (') is a prefix of ('50s). The split of ('50s) to (' 50s) is prevented by
+ * this function because its first subword matches the first subword of an
+ * existing alternative (' 50s,).
+ *
+ * 2. The input word ("who") gets split to (" who"). Its split to ("who ") is
+ * then prevented, as (") is a prefix of ("who) which is unknown.
+ *
+ * XXX I don't have a mathematical proof of correctness, it just happens to work
+ * on the example sentences. [ap]
+ *
+ * FIXME XXX What if a non-first subword is unknown and cannot split further?
+ * For example, for ('50s,) we get an alternative (' 50s ,) in which (50s)
+ * cannot split further because another alternative also starts with (50), but
+ * (50s) is an unknown word (that doesn't usually cause a trouble because
+ * tokens in that alternative don't have a linkage). It will be a good idea to
+ * find out exactly how it happens and a way to avoid that.  A fix "by force"
+ * may be to explicitly mark unknown-words in separate_word() (as originally
+ * designed) and in flatten_wordgraph() ignore alternatives that have
+ * so-unmarked unknown words.
+ */
+static bool word_start_another_alternative(Dictionary dict,
+                                           Gword *unsplit_word,
+                                           const char *altword0)
+{
+	Gword **n;
+
+	lgdebug(+D_WSAA, "\n"); /* Terminate a previous partial trace message. */
+	lgdebug(+D_WSAA, "Checking %s in alternatives of %zu:%s (prev %zu:%s)\n",
+	        altword0, unsplit_word->node_num, unsplit_word->subword,
+	        unsplit_word->prev[0]->node_num, unsplit_word->prev[0]->subword);
+
+	for (n = unsplit_word->prev[0]->next; NULL != *n; n++)
+	{
+		if ((*n)->unsplit_word != unsplit_word) continue;
+		lgdebug(D_WSAA, "Comparing alt %s\n\\", (*n)->subword);
+		if ((0 == strcmp((*n)->subword, altword0) ||
+		    ((0 == strncmp((*n)->subword, altword0, strlen((*n)->subword))) &&
+			 !dictionary_word_is_known(dict, altword0))))
+		{
+			lgdebug(+D_UN, "Preventing alt starts with %s due to existing %zu:%s\n",
+			        altword0, (*n)->node_num, (*n)->subword);
+			return true;
+		}
+	}
+	return false;
+}
+#undef D_WSAA
+#endif /* CHECK_DUPLICATE_ALTS */
+
+/**
+ * Find if a suffix is of a contraction.
+ * XXX This is appropriate for English and maybe for some other languages, and
+ * may need a generalization.
+ * FIXME? Try to work-around the current need of this functions.
+ */
+static char const *contraction_char[] = { "'", "’" };
+
+static bool is_contraction_word(Dictionary dict, const char *s)
+{
+	if (dict->affix_table && dict->affix_table->anysplit)
+		return false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(contraction_char); i++)
+	{
+		if (NULL != strstr(s, contraction_char[i])) return true;
+	}
+	return false;
+}
+
+/*
+ * Return true iff the given word is an AFDICT_xPUNC.
+ *
+ * FIXME:
+ * We cannot directly find if a word is an AFDICT_xPUNC, because
+ * we have no way to mark that in strip_left()/strip_right()/split_mpunc()
+ * (as they don't allocate Gwords for bow),
+ * We also don't have a lookup function for the afdict (since it
+ * doesn't have an in-memory tree structure).
+ */
+static bool is_afdict_punc(const Dictionary afdict, const char *word)
+{
+	if (NULL == afdict) return false;
+
+	for (size_t punc = 0; punc < ARRAY_SIZE(affix_strippable); punc++)
+	{
+		if (AFDICT_UNITS == affix_strippable[punc]) continue;
+		const Afdict_class *punc_list = AFCLASS(afdict, affix_strippable[punc]);
+		size_t l_strippable = punc_list->length;
+
+		for (size_t i = 0; i < l_strippable - punc_list->Nregexes; i++)
+		{
+			/* If the word is subscripted, the affix must be too. */
+			const char *p = punc_list->string[i];
+			const char *w = word;
+			while ((*w == *p) && (*w != '\0')) { w++; p++; }
+			if (*w == *p) return true;
+		}
+	}
+
+	for (size_t punc = 0; punc < ARRAY_SIZE(affix_strippable); punc++)
+	{
+		if (AFDICT_UNITS == affix_strippable[punc]) continue;
+		const Afdict_class *punc_list = AFCLASS(afdict, affix_strippable[punc]);
+
+		for (size_t i = 0; i < punc_list->Nregexes; i++)
+		{
+			/* XXX May miss detection due to no match after stripping. */
+			int start, end;
+			bool match_found =
+				matchspan_regex(punc_list->regex[i], word, &start, &end);
+			if (match_found && (start == 0) && (word[end] == '\0'))
+				return true;
+		}
+	}
+
+	return false;
+}
+
+static bool regex_guess(Dictionary dict, const char *word, Gword *gword)
+{
+		const char *regex_name = match_regex(dict->regex_root, word);
+		if ((NULL != regex_name) && dict_has_word(dict, regex_name))
+		{
+			gword->status |= WS_REGEX;
+			gword->regex_name = regex_name;
+			return true;
+		}
+		return false;
+}
+
+#define PER_GWORD_FUNC(f) Gword *(f)(Sentence sent, Gword *w, unsigned int *arg)
+/**
+ * Perform gword_func() on each gword of the given alternative.
+ */
+static Gword *for_word_alt(Sentence sent, Gword *altp,
+                           PER_GWORD_FUNC(*gword_func), unsigned int *arg)
+{
+	if (NULL == altp) return NULL;
+	Gword *alternative_id = altp->alternative_id;
+
+	for (; altp->alternative_id == alternative_id; altp = altp->next[0])
+	{
+		if (NULL == altp) break; /* Just in case this is a dummy word. */
+
+		Gword *gw = gword_func(sent, altp, arg);
+		if (NULL != gw) return gw;
+
+
+		/* The alternative ends on one of these conditions:
+		 * 1. A different word alternative_id (checked in the loop conditional).
+		 * 2. No next word.
+		 * 3. The word has been issued alone as its own alternative
+		 *    (In that case its alternative_id may belong to a previous
+		 *    longer alternative).
+		 */
+		if ((NULL == altp->next) || altp->issued_unsplit)
+			break; /* Only one token in this alternative. */
+	}
+
+	return NULL;
+}
+
+/**
+ * Return the Gword at the requested position in the given alternative.
+ * @param w A pointer to the Gword at the start of the alternative.
+ * @param arg The requested position. This parameter is destroyed.
+ * @return The Gword at position arg, or NULL if not enough Gwords in the
+ * alternative.
+ */
+static PER_GWORD_FUNC(gword_by_ordinal_position)
+                      //(Sentence sent, Gword *w, int *arg)
+{
+	if (0 == arg[0]) return w;
+	arg[0]--;
+
+	return NULL;
+}
+
+/**
+ * Set WS_INDICT / WS_REGEX if the word is in the dict / regex files.
+ * The first one which is found is set.
+ */
+static PER_GWORD_FUNC(set_word_status)//(Sentence sent, Gword *w, int *arg)
+{
+	unsigned int status = *arg;
+	switch (status)
+	{
+		case WS_INDICT|WS_REGEX:
+			if (!(w->status & (WS_INDICT|WS_REGEX)))
+			{
+				if (dict_has_word(sent->dict, w->subword))
+				{
+					w->status |= WS_INDICT;
+				}
+				else
+				{
+					regex_guess(sent->dict, w->subword, w);
+				}
+			}
+			break;
+
+#if defined HAVE_HUNSPELL || defined HAVE_ASPELL
+		case WS_RUNON:
+		case WS_SPELL:
+		/* Currently used to mark words that are a result of a spelling. */
+			if ((w->status & WS_INDICT) &&
+			    !dict_has_word(sent->dict, w->subword))
+			{
+				status &= ~WS_INDICT;
+			}
+			w->status |= status;
+			break;
+#endif /* HAVE_HUNSPELL */
+
+		default:
+			assert(0, "Invalid status 0x%x\n", status);
+	}
+
+	lgdebug(+D_SW, "Word %s: status=%s\n", w->subword, gword_status(sent, w));
+
+	return NULL;
+}
+
+static PER_GWORD_FUNC(set_tokenization_step)
+                      //(Sentence sent, Gword *w, int *arg)
+{
+	set_word_status(sent, w, (unsigned int []){WS_INDICT|WS_REGEX});
+	w->tokenizing_step = *arg;
+
+	lgdebug(+D_SW, "Word %s: status=%s tokenizing_step=%d\n",
+			  w->subword, gword_status(sent, w), (int)w->tokenizing_step);
+
+	return NULL;
+}
+
+/**
+ * Prevent a further tokenization.
+ * To be used on terminal alternatives.
+ */
+void tokenization_done(Sentence sent, Gword *altp)
+{
+	for_word_alt(sent, altp, set_tokenization_step, (unsigned int[]){TS_DONE});
+}
+
+/**
+ * Issue candidate subwords for unsplit_word (an "alternative").
+ * Issue prefnum elements from prefix, stemnum elements from stem, and suffnum
+ * elements from suffix.  Mark the prefixes and suffixes with INFIX_MARK (the
+ * stems are assumed to be already marked with one of the STEMSUBSCR
+ * possibilities.  Set the Morpheme_type of the subwords.
+ *
+ * The label is used in the wordgraph display, to indicate which section of
+ * tokenizing code has inserted the token. If its first character is
+ * REPLACEMENT_MARK, the token is not necessarily a substring of the word. This
+ * may happen with spell corrections and with the experimental "dictcap"
+ * feature, and is used for setting the word position.
+ *
+ * Return a pointer to the first word of the added alternative.
+ *
+ * TODO Support also middle morphemes if needed.
+ */
+#define D_IWA 6
+Gword *issue_word_alternative(Sentence sent, Gword *unsplit_word,
+                              const char *label,
+                              int prefnum, const char * const *prefix,
+                              int stemnum, const char * const *stem,
+                              int suffnum, const char * const *suffix)
+{
+	if (lisp_issue && sent->lisp_tokenized)
+		return lisp_issue(sent, unsplit_word, label, prefnum, prefix, stemnum, stem, suffnum, suffix);
+	int ai = 0;                     /* affix index */
+	const char * const *affix;      /* affix list pointer */
+	const char * const * const affixlist[] = { prefix, stem, suffix, NULL };
+	const int numlist[] = { prefnum, stemnum, suffnum };
+	enum affixtype { PREFIX, STEM, SUFFIX, END };
+	enum affixtype at;
+	const char infix_mark = INFIX_MARK(sent->dict->affix_table);
+	Gword *subword;                 /* subword of the current token */
+	Gword *psubword = NULL;         /* subword of the previous token */
+	const int token_tot = prefnum + stemnum + suffnum; /* number of tokens */
+	Morpheme_type morpheme_type = MT_NOT_SET;
+	Gword *alternative_id = NULL;   /* to be set to the start subword */
+	bool subword_eq_unsplit_word;
+	bool last_split = false;        /* this is a final token */
+	int *strlen_cache = alloca(token_tot * sizeof(int)); /* token length cache */
+#ifdef DEBUG
+	Gword *sole_alternative_of_itself = NULL;
+#endif
+
+	if (unsplit_word->split_counter > MAX_SPLITS)
+	{
+		prt_error("Error: Word %s reached %d splits. "
+		          "It will not get split further. The result is undefined.\n"
+		          "Run with !verbosity="STRINGIFY(D_SW)" to debug\n",
+		          unsplit_word->subword, MAX_SPLITS);
+		unsplit_word->tokenizing_step = TS_DONE;
+		return NULL;
+	}
+	/* The incremented split_counter will be assigned to the created subwords. */
+
+	lgdebug(+D_IWA, "(%s) Gword %zu:%s split (split_counter=%zu) into", label,
+	        unsplit_word->node_num, unsplit_word->subword,
+	        unsplit_word->split_counter);
+
+	/* Allocate memory which is enough for the longest token. */
+	int maxword = 0;
+	for (ai = 0, at = PREFIX; at < END; at++)
+	{
+		int affixnum = numlist[at];
+		char morpheme_sym[] = "pts";
+
+		/* This loop computes too things:
+		 * 1. strlen_cache - Token lengths - up to a SUBSCRIPT_MARK if exists.
+		 * 2. maxword      - Maximum such token length.  */
+		for (affix = affixlist[at]; affixnum-- > 0; affix++, ai++)
+		{
+			strlen_cache[ai] = (int)strcspn(*affix, subscript_mark_str());
+			//printf("'%s' strlen_cache[%d]=%d\n",*affix,ai,strlen_cache[ai]);
+			maxword = MAX(maxword, strlen_cache[ai]);
+			lgdebug(D_IWA, " %c:%s", morpheme_sym[at],
+			        ('\0' == (*affix)[0]) ? "[null]" : *affix);
+		}
+	}
+
+	char * const buff = alloca(maxword + 2); /* strlen + INFIX_MARK + NUL */
+	const char *token;
+
+	for (ai = 0, at = PREFIX; at < END; at++)
+	{
+		int affixnum = numlist[at];
+
+		for (affix = affixlist[at]; affixnum-- > 0; affix++, ai++)
+		{
+			token = *affix; /* avoid copying if possible */
+			switch (at)
+			{
+				/* Mark the token with INFIX_MARK if needed. */
+				case PREFIX: /* set to word= */
+					if ('\0' != infix_mark)
+					{
+						size_t sz = strlen_cache[ai];
+						memcpy(buff, *affix, sz);
+						buff[sz] = infix_mark;
+						buff[sz+1] = '\0';
+						last_split = true;
+						token = buff;
+					}
+					if (is_contraction_word(sent->dict, unsplit_word->subword))
+						morpheme_type = MT_CONTR;
+					else
+						morpheme_type = MT_PREFIX;
+					break;
+				case STEM:   /* already word, word.=, word.=x */
+					/* Stems are already marked with a stem subscript, if needed.
+					 * The possible marks are set in the affix class STEMSUBSCR. */
+					if (is_stem(token))
+					{
+						morpheme_type = MT_STEM;
+						last_split = true;
+					}
+					else if (is_afdict_punc(sent->dict->affix_table, token))
+					{
+						morpheme_type = MT_PUNC;
+					}
+					else
+					{
+						morpheme_type = MT_WORD;
+					}
+					break;
+				case SUFFIX: /* set to =word */
+					/* XXX If the suffix starts with an apostrophe, don't mark it.
+					 * Actually - any non-alpha is checked. The random-splitting
+					 * "languages" always need the suffix marking. */
+					if (((NULL == sent->dict->affix_table->anysplit) &&
+					     ('\0' != (*affix)[0]) &&
+					     !is_utf8_alpha(*affix, sent->dict->lctype)) ||
+					    '\0' == infix_mark)
+					{
+						if (is_contraction_word(sent->dict, unsplit_word->subword))
+							morpheme_type = MT_CONTR;
+						else
+							morpheme_type = MT_WORD;
+						break;
+					}
+					last_split = true;
+					buff[0] = infix_mark;
+					strcpy(&buff[1], *affix);
+					morpheme_type = MT_SUFFIX;
+					token = buff;
+					break;
+				case END:
+					assert(true, "affixtype END reached");
+			}
+
+#ifdef CHECK_DUPLICATE_ALTS
+			/* FIXME Use another method instead of checking the label. */
+			if ((0 == ai) && (1 < token_tot) && (label[0] == 'r') &&
+				 word_start_another_alternative(sent->dict, unsplit_word, token))
+			{
+				/* When called due to left/right strip, the code shouldn't use the
+				 * returned value due to the possibility of this returned NULL. */
+				return NULL;
+			}
+#endif /* CHECK_DUPLICATE_ALTS */
+
+			subword_eq_unsplit_word= (0 == strcmp(unsplit_word->subword, token));
+
+			if ((1 == token_tot) && subword_eq_unsplit_word)
+			{
+				/* Prevent adding a subword as a sole alternative to itself. */
+				Gword **q;
+
+				unsplit_word->issued_unsplit = true;
+
+				/*
+				 *  If WS_HASALT is unset, then this is the first alternative.
+				 */
+				if (!(unsplit_word->status & WS_HASALT))
+				{
+					/* The unsplit_word itself got issued here as the first
+					 * alternative of itself. In order that it will not become the
+					 * sole alternative of itself, just return. In
+					 * remqueue_gword(), issue_word_alternative() is invoked
+					 * again if needed - see the next comment. */
+					word_label(sent, unsplit_word, "+", label);
+					word_label(sent, unsplit_word, NULL, "IU");
+					lgdebug(D_IWA, " (issued_unsplit)\n");
+					/* Note: The original morpheme_type is preserved.
+					 * The morpheme_type value set above is just ignored. */
+					return unsplit_word;
+				}
+
+				if (unsplit_word->status & WS_UNSPLIT)
+				{
+					/* If we are here, there is tokenization logic error in the
+					 * program, as the word has been issued as an alternative of
+					 * itself an additional time. If we proceed it would mess the
+					 * Wordgraph pointers. Just warn (if verbosity>0) and return.
+					 * The return value is not likely to be used in such a case,
+					 * since this is an issuing of a single word.
+					 *
+					 * Note: In case a new tokenization logic permits adding a
+					 * word more than once, just remove this warning. */
+					if (0 < verbosity)
+					{
+						prt_error("Warning: Internal error: "
+						          "word \"%s\" got issued more than once\n",
+						          unsplit_word->subword);
+					}
+					return NULL;
+				}
+
+				/* We arrive when a word is issued as an alternative of itself and
+				 * it already has at least one another alternative. This may happen
+				 * when the word is issued as a second and on alternative, or when
+				 * we are invoked from remqueue_gword() if it finds that
+				 * unsplit_word->issued_unsplit is true and there are
+				 * alternatives. Due to the alternatives, the unsplit_word is not
+				 * connected to the word flow. We reconnect it here to its former
+				 * prev/next words so it will serve as an alternative too. */
+
+				/* Scan its "prev" words and add it as their "next" word */
+				for (q = unsplit_word->prev; *q; q++)
+					gwordlist_append(&(*q)->next, unsplit_word);
+				/* Scan its "next" words and add it as their "prev" word */
+				for (q = unsplit_word->next; *q; q++)
+					gwordlist_append(&(*q)->prev, unsplit_word);
+				word_label(sent, unsplit_word, "+", label);
+				word_label(sent, unsplit_word, NULL, "R");
+				unsplit_word->status |= WS_UNSPLIT;
+
+				alternative_id = unsplit_word->alternative_id;
+#ifdef DEBUG
+				sole_alternative_of_itself = unsplit_word;
+#endif
+				lgdebug(D_IWA, " (reconnected)");
+
+			}
+			else
+			{
+				/* Add the token as a subword of this alternative */
+				subword = gword_new(sent, token);
+				subword->unsplit_word = unsplit_word;
+				subword->split_counter = unsplit_word->split_counter + 1;
+				subword->morpheme_type = morpheme_type;
+				if (MT_PUNC == morpheme_type) /* It's a terminal token */
+					tokenization_done(sent, subword);
+
+				if (!sent->dict->affix_table->pre_suf_class_exists && last_split &&
+				    !(sent->dict->affix_table && sent->dict->affix_table->anysplit))
+				{
+					/* XXX The "tr" and "kz" dictionaries depend on specifying
+					 * compound suffixes which are not in the dict file, in the
+					 * SUF affix class. This allows them to split farther.
+					 * However, there is a need to detail all the supported
+					 * combinations of compound suffixes.
+					 * FIXME: There is a need for a real multi affix splitter.
+					 *
+					 * This way of allowing suffixes to split further is very
+					 * much not * efficient, as suffixes need to be reexamined.
+					 * To solve that, pre_suf_class_exists indicates whether
+					 * SUF and/or PRE are used in the affix file.*/
+
+					/* This is a stem, or an affix which is marked by INFIX_MARK.
+					 * Hence it must be a dict word - regex/spell are not done
+					 * for stems/affixes. Also, it cannot split further.
+					 * Save resources by marking it accordingly. */
+					subword->status |= WS_INDICT;
+					subword->tokenizing_step = TS_DONE;
+				}
+				word_label(sent, subword, "+", label);
+
+				/* If the subword is equal to the unsplit_word (may happen when the
+				 * word is issued together with "virtual" morphemes) we should not
+				 * queue it for further processing, in order to prevent an infinite
+				 * loop. */
+				if (!subword_eq_unsplit_word)
+					gwordqueue_add(sent, subword);
+
+				/* The spelling properties are inherited over morpheme split */
+				if (unsplit_word->status & (WS_SPELL|WS_RUNON))
+				    subword->status |= unsplit_word->status & (WS_SPELL|WS_RUNON);
+
+				if (0 == ai) /* first subword of this alternative */
+				{
+					subword->start = unsplit_word->start;
+					if (REPLACEMENT_MARK[0] == label[0])
+					{
+					/* This is a replacement word (a spell correction or a
+					 * "feature" word). Set its end position to the whole
+					 * unsplit_word.  For "feature" words this may not be accurate,
+					 * but it doesn't matter for now ("dictcap" is experimental). */
+						subword->end = unsplit_word->end;
+					}
+					else
+					{
+						subword->end = subword->start + strlen_cache[ai];
+						/* Account for case conversion length difference. */
+						if (subword->status & WS_FIRSTUPPER)
+						{
+							int uclen = utf8_charlen(unsplit_word->subword);
+							int lclen = utf8_charlen(token);
+							if ((uclen > 0) && (lclen > 0))
+								subword->end += uclen - lclen;
+						}
+						//printf(">>>SUBWORD '%s' %ld:%ld\n", subword->subword, subword->start-sent->orig_sentence, subword->end-sent->orig_sentence);
+					}
+
+					if (unsplit_word->status & WS_FIRSTUPPER)
+						subword->status |= WS_FIRSTUPPER;
+
+					/* Arrange for subword to be the "next" word of the previous
+					 * words of unsplit_word. There are 2 cases:
+					 * - If this is not the first alternative - add the subword to
+					 *   their "next" links.
+					 * - If this is the first alternative - replace the "next" link
+					 *   pointing to unsplit_word with a link to subword,
+					 *   disconnecting unsplit_word from its RHS. */
+					Gword **p;
+
+					alternative_id = subword;
+
+					//previous_wordgraph_nextalts(sent, unsplit_word, subword);
+					/* Scan the said previous words. */
+					for (p = unsplit_word->prev; NULL != *p; p++)
+					{
+						Gword **n;
+
+						/* Create the "prev" link for subword */
+						gwordlist_append(&subword->prev, *p);
+
+						if (unsplit_word->status & WS_HASALT)
+						{
+							gwordlist_append(&(*p)->next, subword);
+						}
+						else
+						{
+							/* Scan the said "next" links */
+							for(n = (*p)->next; NULL != *n; n++)
+							{
+								if (*n == unsplit_word)
+								{
+									/* Now finally replace the "next" link */
+									*n = subword;
+									break;
+								}
+							}
+							assert(NULL != *n, "Adding subword '%s': "
+							       "No corresponding next link for a prev link: "
+							       "prevword='%s' word='%s'",
+							       subword->subword, (*p)->subword, unsplit_word->subword);
+						}
+					}
+				}
+
+				if (token_tot-1 == ai) /* last subword of this alternative */
+				{
+
+					/* Arrange for subword to be the "prev" word of the next words of
+					 * unsplit_word. There are 2 cases:
+					 * - If this is not the first alternative - add the subword to
+					 *   their "prev" links.
+					 * - If this is the first alternative - replace the "prev" link
+					 *   pointing to unsplit_word with a link to subword,
+					 *   disconnecting unsplit_word from its LHS.
+					 */
+					Gword **n;
+
+					//next_wordgraph_prevalts(sent, unsplit_word, subword);
+					/* Scan the said next words. */
+					for (n = unsplit_word->next; NULL != *n; n++)
+					{
+						Gword **p;
+
+						/* Create the "next" link for subword */
+						gwordlist_append(&subword->next, *n);
+
+						if (unsplit_word->status & WS_HASALT)
+						{
+							gwordlist_append(&(*n)->prev, subword);
+						}
+						else
+						{
+							/* Scan the said "prev" links */
+							for(p = (*n)->prev; NULL != *p; p++)
+							{
+								if (*p == unsplit_word)
+								{
+									/* Now finally replace the "prev" link */
+									*p = subword;
+									break;
+								}
+							}
+							assert(NULL!=*p,
+								"Adding subword '%s': "
+								"No corresponding prev link for a next link"
+								"nextword='%s' word='%s'",
+								subword->subword, (*n)->subword, unsplit_word->subword);
+						}
+
+					}
+				}
+
+				if (0 < ai)            /* not the first subword */
+				{
+					if (REPLACEMENT_MARK[0] == label[0])
+					{
+						subword->start = unsplit_word->start;
+						subword->end = unsplit_word->end;
+					}
+					else
+					{
+						subword->start = psubword->end;
+						subword->end = subword->start + strlen_cache[ai];
+					}
+
+					gwordlist_append(&psubword->next, subword);
+					gwordlist_append(&subword->prev, psubword);
+				}
+
+				subword->alternative_id = alternative_id;
+				psubword = subword;
+			}
+		}
+	}
+
+	unsplit_word->status |= WS_HASALT;
+	lgdebug(D_IWA, "\n");
+
+#ifdef DEBUG
+			/* Check if the alternative that has just been added already exists.
+			 * If it exists - just warn. */
+			{
+				Gword **prev = unsplit_word->prev;
+				Gword *curr_alt = sole_alternative_of_itself ?
+					sole_alternative_of_itself : alternative_id;
+				Gword **alts;
+
+				assert(curr_alt, "'%s': No alt mark", unsplit_word->subword);
+				assert(prev, "'%s': No prev", unsplit_word->subword);
+				assert(prev[0], "'%s': No prev[0]", unsplit_word->subword);
+				assert(prev[0]->next, "%s': No next",prev[0]->subword);
+				assert(prev[0]->next[0], "'%s': No next[0]",prev[0]->subword);
+				for (alts = prev[0]->next; *alts; alts++)
+				{
+					if ((*alts)->unsplit_word != unsplit_word) continue;
+
+					Gword *calt = curr_alt; /* check alternative */
+					Gword *oalt; /* old alternatives */
+					size_t token_no = token_tot;
+
+					if (*alts == curr_alt) break;
+					for (oalt = *alts; token_no > 0; oalt = oalt->next[0])
+					{
+						if (0 != (strcmp(oalt->subword, calt->subword)))
+							break;
+						calt = calt->next[0];
+						token_no--;
+					}
+					if (token_tot) continue;
+					prt_error("Error: >>>DEBUG>>>: '%s' "
+					          "(alternative start '%s', len=%d): "
+					          "Alternative already exists!\n",
+					          curr_alt->subword, unsplit_word->subword, token_tot);
+				}
+			}
+#endif
+
+	return alternative_id;
+}
+#undef D_IWA
+
+#define D_RWW 6
+static void remqueue_gword(const Sentence sent)
+{
+	word_queue_t *const wq = sent->word_queue;
+	assert(NULL!=wq, "Trying to remove a word from an empty word queue");
+	Gword *w = wq->word;
+
+	lgdebug(+D_RWW, "Word '%s'%s%s\n", w->subword,
+	        w->issued_unsplit ? " issued_unsplit" : "",
+	        (w->status & WS_HASALT) ? " WS_HASALT" : "");
+
+	/* If the word should have an alternative which includes itself, add it as an
+	 * additional alternative (unless it has already been added, as indicated by
+	 * WS_UNSPLIT).
+	 * See the comments in issue_word_alternative() where remqueue_gword is
+	 * mentioned. */
+	if (w->issued_unsplit && (w->status & WS_HASALT) && !(w->status & WS_UNSPLIT))
+	{
+		issue_word_alternative(sent, w, "RQ" ,0,NULL, 1,&w->subword, 0,NULL);
+	}
+
+#if WORDGRAPH_PARSER /* not defined */
+	/* If the parsers are modified to work directly on the Wordgraph. */
+	build_expressions(wq->word);
+#endif
+
+	/* Finally, remove the word from the queue. */
+	sent->word_queue = wq->next;
+	free(wq);
+}
+#undef D_RWW
+
+static Gword *wordgraph_getqueue_word(Sentence sent)
+{
+	Gword *w;
+
+	if (NULL == sent->word_queue) return NULL;
+	w = sent->word_queue->word;
+
+	return w;
+}
+
+static const char ** resize_alts(const char **arr, size_t len)
+{
+	arr = realloc(arr, (len+2) * sizeof(char *));
+	arr[len+1] = NULL;
+	return arr;
+}
+
+void altappend(Sentence sent, const char ***altp, const char *w)
+{
+	size_t n = altlen(*altp);
+
+	*altp = resize_alts(*altp, n);
+	(*altp)[n] = string_set_add(w, sent->string_set);
+}
+
+static void altfree(const char **alts)
+{
+	free(alts);
+}
+
+/*
+	Here's a summary of how subscripts are handled:
+
+	Reading the dictionary:
+
+	  If the last "." in a string is followed by a non-digit character,
+	  then the "." and everything after it is considered to be the subscript
+	  of the word.
+
+	  Quote marks are used to allow you to define words in the dictionary
+	  which would otherwise be considered part of the dictionary, as in
+
+	   ";": {@Xca-} & Xx- & (W+ or Qd+) & {Xx+};
+	   "%" : (ND- & {DD-} & <noun-sub-x> &
+		   (<noun-main-x> or B*x+)) or (ND- & (OD- or AN+));
+
+	Rules for chopping words from the input sentence:
+
+	   First the prefix chars are stripped off of the word.  These
+	   characters are "(" and "$" (and now "``")
+
+	   Now, repeat the following as long as necessary:
+
+		   Look up the word in the dictionary.
+		   If it's there, the process terminates.
+
+		   If it's not there and it ends in one of the right strippable
+		   strings (see "strip_right") then remove the strippable string
+		   and make it into a separate word.
+
+		   If there is no strippable string, then the process terminates.
+
+	When does a word in the sentence match a word in the dictionary?
+
+		The matching is done disregarding the subscript of the dictionary
+		word. This means a sentence word can match at most one dictionary word
+		that doesn't have a subscript, and many words that have a subscript.
+
+	So, under this system, the dictionary could have the words "Ill" and
+	also the word "Ill."  It could also have the word "i.e.", which could be
+	used in a sentence.
+*/
+
+#ifdef DEBUG_WORDGRAPH
+/**
+ * Split special synthetic words, for Wordgraph handling debug.
+ * Word syntax (recursively): LABEL(WORD+WORD+...|WORD+...)
+ * Notations in the word syntax:
+ *    +: a separator between words of the same alternative.
+ *    |: a separator between alternatives.
+ *    LABEL: (optional) mark the graph node by a name (for convenience).
+ *    (): refers to the unsplit word, in order to generate it as an
+ * alternative to itself. E.g. (A|()) generates A as one alternative and the
+ * whole unsplit word as the other one.
+ * Example sentence: K Ax(BC((mD2+e+F)+(G+h)|(v+w)) C(3|J)) L (()|X+Y)
+ * If no split is needed, word syntax errors are silently ignored.
+ * Null-string subwords are not allowed, e.g.: A(|B) C(+) D(E|)
+ */
+static bool synthetic_split(Sentence sent, Gword *unsplit_word)
+{
+	const char *const w = unsplit_word->subword;
+	const char *c = w;
+	const char *s = w;
+	int plevel = 0;
+	const char **alts = NULL;
+	bool can_split = false;
+	const size_t len = strlen(c);
+	char *alt = alloca(len+1);
+#define SYNTHSPLIT_ERROR(e) ("Error: synthetic_split(): word '%s':" e "\n")
+
+	/* Synthetic sentences are marked by a special initial character. */
+	if (SYNTHETIC_SENTENCE_MARK != sent->orig_sentence[0]) return false;
+
+	assert(0 != len, "Empty-string word");
+	if (')' != w[len-1]) return false; /* no split needed (syntax not checked) */
+
+	do
+	{
+		switch (*c)
+		{
+			case '(':
+				if (0 == plevel) s = c + 1;
+				plevel++;
+				break;
+			case ')':
+			case '+':
+			case '|':
+				if (1 == plevel)
+				{
+					if (c == s)
+					{
+						prt_error(SYNTHSPLIT_ERROR("(empty subword)."), w);
+						goto error;
+					}
+					strncpy(alt, s, c-s);
+					alt[c-s] = '\0';
+					if (0 == strcmp(alt, "()"))
+					{
+						/* The word is an alternative to itself. It is not going to
+						 * loop due to a special handling in issue_word_alternative().
+						 */
+						strcpy(alt, w);
+					}
+					altappend(sent, &alts, alt);
+					s = c + 1;
+
+					if ('|' == *c)
+					{
+						if (alts)
+							issue_word_alternative(sent, unsplit_word, "SS", 0,NULL,
+							                       altlen(alts),alts, 0,NULL);
+						can_split = true;
+						free(alts);
+						alts = NULL;
+					}
+				}
+				if (')' == *c) plevel--;
+				break;
+			default:
+				if (!(((*c >= 'a') && (*c <= 'z')) ||
+				      ((*c >= 'A') && (*c <= 'Z')) ||
+				      ((*c >= '0') && (*c <= '9')) ||
+				      ('_' == *c)))
+				{
+					prt_error(SYNTHSPLIT_ERROR("('%c' not alphanumeric)."), w, *c);
+					goto error;
+				}
+		}
+		if (0 > plevel)
+		{
+			prt_error(SYNTHSPLIT_ERROR("extra ')'"), w);
+			goto error;
+		}
+
+	} while ('\0' != *++c);
+
+	if (0 < plevel)
+	{
+		prt_error(SYNTHSPLIT_ERROR("missing '('."), w);
+		goto error;
+	}
+
+	if (alts)
+	{
+		issue_word_alternative(sent, unsplit_word, "SS", 0,NULL,
+		                       altlen(alts),alts, 0,NULL);
+		can_split = true;
+	}
+
+error:
+	free(alts);
+	return can_split;
+}
+#endif /* DEBUG_WORDGRAPH */
+
+/**
+ * Add the given prefix, word and suffix as an alternative.
+ * If STEMSUBSCR is define in the affix file, use its values as possible
+ * subscripts for the word. In that case, if the word cannot be found in
+ * the dict with any of the given stem suffixes, the alternative is not
+ * valid and thus not added.
+ *
+ * If unsplit_word is null, this function actually only checks whether
+ * the alternative is valid as described above. This is used for checking
+ * is a spell guess result if valid if the word itself is not in the dict.
+ * FIXME: If a word can split it doesn't follow it is a "real" dictionary
+ * word, as there can still be no links between some of its parts.
+ *
+ * Return true if the alternative is valid, else false.
+ */
+static bool add_alternative_with_subscr(Sentence sent,
+                                        Gword * unsplit_word,
+                                        const char * prefix,
+                                        const char * word,
+                                        const char * suffix)
+{
+	Dictionary dict = sent->dict;
+	Afdict_class * stemsubscr_list =
+	   AFCLASS(dict->affix_table, AFDICT_STEMSUBSCR);
+	const char ** stemsubscr = stemsubscr_list->string;
+	size_t stemsubscr_count = stemsubscr_list->length;
+	bool word_is_in_dict = false;
+	bool issue_alternatives = (NULL != unsplit_word);
+
+	if (0 == stemsubscr_count)
+	{
+		if (issue_alternatives)
+		{
+			word_is_in_dict = true;
+			issue_word_alternative(sent, unsplit_word, "AWS",
+			                       (prefix ? 1 : 0),&prefix, 1,&word,
+			                       (suffix ? 1 : 0),&suffix);
+		}
+		else
+		{
+			/* This is a compound-word spell check. Reject unknown words.
+			 * XXX: What if the word is capitalized? */
+			word_is_in_dict = dict_has_word(dict, word);
+		}
+	}
+	else
+	{
+		size_t si;
+		size_t wlen = strlen(word);
+		size_t slen = 0;
+		char *w;
+
+		for (si = 0; si < stemsubscr_count; si++)
+		{
+			slen = MAX(slen, strlen(stemsubscr[si]));
+		}
+		w = alloca(wlen + slen + 1);
+		strcpy(w, word);
+
+		for (si = 0; si < stemsubscr_count; si++)
+		{
+			strcpy(&w[wlen], stemsubscr[si]);
+
+			/* We should not match regexes to stems. */
+			if (dict_has_word(dict, w))
+			{
+				word_is_in_dict = true;
+				if (issue_alternatives)
+				{
+					issue_word_alternative(sent, unsplit_word, "AWS",
+					   (prefix ? 1 : 0),&prefix, 1,(const char **)&w, 1,&suffix);
+				}
+			}
+		}
+	}
+
+	lgdebug(+D_SW,"Stem subscript not found: p:%s t:%s s:%s\n",
+	        prefix ? prefix : "(none)", word, suffix ? suffix : "(none)");
+	return word_is_in_dict;
+}
+
+/**
+ * Split word into prefix, stem and suffix.
+ * It can also split contracted words (like he's).
+ * Alternatives are generated if issue_alternatives=true.
+ * Return value:
+ *
+ * The prefix code is only lightly validated by actual use.
+ *
+ * If unsplit_word is null, this function actually only checks whether
+ * the word can split. This is used for checking if a spell guess result is
+ * valid if the word itself is not in the dict. See also
+ * add_alternative_with_subscr().
+ */
+static bool suffix_split(Sentence sent, Gword *unsplit_word, const char *w)
+{
+	int i, j;
+	Afdict_class *prefix_list, *suffix_list;
+	int p_strippable, s_strippable;
+	const char **prefix, **suffix;
+	const char *no_suffix = NULL;
+	bool word_can_split = false;
+	const Dictionary dict = sent->dict;
+	const char *wend = w + strlen(w);
+	char *newword = alloca(wend-w+1);
+
+	/* Set up affix tables. */
+	if (NULL == dict->affix_table) return false;
+	prefix_list = AFCLASS(dict->affix_table, AFDICT_PRE);
+	p_strippable = prefix_list->length;
+	prefix = prefix_list->string;
+	suffix_list = AFCLASS(dict->affix_table, AFDICT_SUF);
+	s_strippable = suffix_list->length;
+	suffix = suffix_list->string;
+
+	if (INT_MAX == s_strippable) return false;
+
+	/* Go through once for each suffix; then go through one
+	 * final time for the no-suffix case (i.e. to look for
+	 * prefixes only, without suffixes). */
+	for (i = 0; i <= s_strippable; i++, suffix++)
+	{
+		bool did_split = false;
+		size_t suflen = 0;
+		if (i < s_strippable)
+		{
+			suflen = strlen(*suffix);
+			 /* The remaining w is too short for a possible match.
+			  * In addition, don't allow empty stems. */
+			if ((size_t) (wend-w) < suflen+1) continue;
+
+			/* A lang like Russian allows empty suffixes, which have a real
+			 * morphological linkage. In the following check, the empty suffix
+			 * always matches. */
+			if (0 == strncmp(wend-suflen, *suffix, suflen))
+			{
+				size_t sz = (wend-w)-suflen;
+				strncpy(newword, w, sz);
+				newword[sz] = '\0';
+
+				/* Check if the remainder is in the dictionary.
+				 * In case we try to split a contracted word, the first word
+				 * may match a regex. Hence dictionary_word_is_known() is
+				 * used and not dict_has_word().
+				 * Note: Unlike previous versions, stems cannot match a regex
+				 * here, and stem capitalization need to be handled elsewhere. */
+				if ((is_contraction_word(dict, w) &&
+				    dictionary_word_is_known(dict, newword)) ||
+				    dict_has_word(dict, newword))
+				{
+					did_split = true;
+					word_can_split |=
+						add_alternative_with_subscr(sent, unsplit_word,
+						                            NULL, newword, *suffix);
+				}
+			}
+		}
+		else
+		{
+			suflen = 0;
+			suffix = &no_suffix;
+		}
+
+		/*
+		 * Try stripping off prefixes. Avoid double-counting and
+		 * other trouble by doing this only if we split off a suffix,
+		 * or if there is no suffix.
+		 */
+		if (did_split || 0==suflen)
+		{
+			for (j = 0; j < p_strippable; j++)
+			{
+				size_t prelen = strlen(prefix[j]);
+
+				/* A zero length "stem" is not allowed here. In any case,
+				 * it cannot be handled (yet) by the rest of the code. */
+				if (suflen+prelen < (size_t) (wend-w)
+				    && strncmp(w, prefix[j], prelen) == 0)
+				{
+					strcpy(newword, w+prelen);
+					/* ??? Do we need a regex match? */
+					if (dict_has_word(dict, newword))
+					{
+						word_can_split |=
+							add_alternative_with_subscr(sent, unsplit_word, prefix[j],
+								                         newword, *suffix);
+					}
+				}
+			}
+		}
+	}
+
+	return word_can_split;
+}
+
+#define HEB_PRENUM_MAX 5   /* no more than 5 prefix "subwords" */
+#define HEB_UTF8_BYTES 2   /* Hebrew UTF8 characters are always 2-byte */
+#define HEB_CHAREQ(s, c) (strncmp(s, c, HEB_UTF8_BYTES) == 0)
+/**
+ * Handle "formative letters"  ב, ה, ו, כ, ל, מ, ש.
+ * Split word into multiple prefix "subwords" (1-3 characters each)
+ * and an unprefixed word (which must be in the dictionary or be null)
+ * in all possible ways (even when the prefix combination is not valid,
+ * the LG rules will resolve that).
+ * If the whole word (i.e. including the prefixes) is in the dictionary,
+ * the word will be added in separate_word().
+ * Add all the alternatives.
+ * The assumptions used prevent a large number of false splits.
+ * They may be relaxed later.
+ *
+ * XXX Because the grammatical rules of which prefixes are valid for the
+ * remaining word are not checked, non-existing words may get split. In such a
+ * case there is no opportunity for a regex or spell check of this unknown word.
+ * FIXME Before issuing an alternative, validate that the combination is
+ * supported by the dict.
+ *
+ * Note: This function currently does more than absolutely needed for LG,
+ * in order to simplify the initial Hebrew dictionary.
+ * It may be latter replaced by a simpler version.
+ *
+ * These algorithm is most probably very Hebrew-specific.
+ * These assumptions are used:
+ * - the prefix consists of subwords
+ * - longer subwords have priority over shorter ones
+ * - subwords in a prefix are unique ('ככ' is considered here as one "subword")
+ * - input words with length <= 2 don't have a prefix
+ * - each character uses 2 bytes (can be fixed)
+ * - the input word contains only Hebrew characters
+ * - the letter "ו" (vav) can only be the first prefix subword
+ * - if the last prefix subword is not "ו" and the word (length>2) starts
+ *   with 2 "ו", the actual word to be looked up starts with one "ו"
+ *   (see also TBD there)
+ * - a prefix can be stand-alone (an input word that consists of prefixes)
+ *
+ * To implement this function in a way which is appropriate for more languages,
+ * Hunspell-like definitions (but more general) are needed.
+ */
+static bool mprefix_split(Sentence sent, Gword *unsplit_word, const char *word)
+{
+	int i;
+	Afdict_class *mprefix_list;
+	int mp_strippable;
+	const char **mprefix;
+	const char *newword;
+	const char *w;
+	int sz = 0;
+	bool word_is_in_dict = false;
+	int split_prefix_i = 0;  /* split prefix index */
+	const char *split_prefix[HEB_PRENUM_MAX]; /* the whole prefix */
+	bool *pseen;             /* prefix "subword" seen (not allowed again) */
+	int pfound;              /* index of longer prefix found at a prefix level */
+	Dictionary dict = sent->dict;
+	int wordlen;
+	int wlen;
+	int plen = 0;
+	Gword *altp;
+	bool split_check = (NULL == unsplit_word);
+
+	/* Set up affix table  */
+	if (NULL == dict->affix_table) return false;
+	mprefix_list = AFCLASS(dict->affix_table, AFDICT_MPRE);
+	mp_strippable = mprefix_list->length;
+	if (0 == mp_strippable) return false;
+	/* The mprefix list is reversed-sorted according to prefix length.
+	 * The code here depends on that. */
+	mprefix = mprefix_list->string;
+
+	pseen = alloca(mp_strippable * sizeof(*pseen));
+	/* Assuming zeroed-out bytes are interpreted as false. */
+	memset(pseen, 0, mp_strippable * sizeof(*pseen));
+
+	w = word;
+	wordlen = strlen(word);
+	do
+	{
+		pfound = -1;
+
+		for (i=0; i<mp_strippable; i++)
+		{
+			/* Subwords in a prefix are unique */
+			if (pseen[i])
+				continue;
+
+			/* The letter "ו" can only be the first prefix subword */
+			if ((split_prefix_i > 0) &&
+			 HEB_CHAREQ(mprefix[i], "ו") && (HEB_CHAREQ(w, "ו")))
+			{
+				continue;
+			}
+
+			plen = strlen(mprefix[i]);
+			wlen = strlen(w);
+			sz = wlen - plen;
+			if (strncmp(w, mprefix[i], plen) == 0)
+			{
+				if (-1 == pfound) pfound = i;
+				newword = w + plen;
+				/* Check for non-vav before vav */
+				if (!HEB_CHAREQ(mprefix[i], "ו") && (HEB_CHAREQ(newword, "ו")))
+				{
+					/* Non-vav before a single-vav - not in a prefix */
+					if (!HEB_CHAREQ(newword+HEB_UTF8_BYTES, "ו"))
+						continue;
+
+					/* Non-vav before 2-vav */
+					if (newword[HEB_UTF8_BYTES+1])
+						newword += HEB_UTF8_BYTES; /* strip one 'ו' */
+					/* TBD: check word also without stripping. */
+				}
+				pseen[i] = true;
+				split_prefix[split_prefix_i] = mprefix[i];
+				if (0 == sz) /* stand-alone prefix */
+				{
+					word_is_in_dict = true;
+					/* Add the prefix alone */
+					lgdebug(+D_UN, "Whole-word prefix: %s\n", word);
+					if (split_check) return true;
+					altp = issue_word_alternative(sent, unsplit_word, "MPW",
+					          split_prefix_i+1,split_prefix, 0,NULL, 0,NULL);
+					tokenization_done(sent, altp);
+					/* If the prefix is a valid word,
+					 * It has been added in separate_word() as a word */
+					break;
+				}
+				if (dictionary_word_is_known(dict, newword))
+				{
+					word_is_in_dict = true;
+					lgdebug(+D_UN, "Splitting off a prefix: %.*s-%s\n",
+					        wordlen-sz, word, newword);
+					if (split_check) return true;
+					altp = issue_word_alternative(sent, unsplit_word, "MPS",
+					          split_prefix_i+1,split_prefix, 1,&newword, 0,NULL);
+					tokenization_done(sent, altp);
+				}
+			}
+		}
+		if ((-1 != pfound) && (i != pfound))
+		{
+			/* A previous prefix is the longer one - use it */
+			split_prefix[split_prefix_i] = mprefix[pfound];
+			plen = strlen(mprefix[pfound]);
+			w += plen;
+		}
+#if 0
+		else
+		{
+			/* Unneeded? */
+			w = newword;
+		}
+#endif
+		split_prefix_i++;
+	/* "wlen + sz < wordlen" is true if a vav has been stripped */
+	} while ((sz > 0) && (-1 != pfound) && (split_prefix_i < HEB_PRENUM_MAX));
+
+	return word_is_in_dict;
+}
+
+/* Return true if the word might be capitalized by convention:
+ * -- if it's the first word of a sentence
+ * -- if it's the first word following a colon, a period, a question mark,
+ *    or any bullet (For example:  VII. Ancient Rome)
+ * -- if it's the first word following an ellipsis
+ * -- if it's the first word of a quote
+ *
+ * XXX FIXME: These rules are rather English-centric.  Someone should
+ * do something about this someday.
+ */
+static bool is_capitalizable(const Dictionary dict, const Gword *word)
+{
+	/* Do not use these hard-coded capitalization rules. */
+	if (dict->disable_downcasing) return false;
+
+	/* Words at the start of sentences are capitalizable */
+	if (MT_WALL == word->prev[0]->morpheme_type) return true;
+	if (MT_INFRASTRUCTURE == word->prev[0]->morpheme_type) return true;
+
+	/* Words following colons are capitalizable. */
+	/* Mid-text periods and question marks are sentence-splitters. */
+	if (strcmp(":", word->prev[0]->subword) == 0 ||
+		 strcmp(".", word->prev[0]->subword) == 0 ||
+		 strcmp("...", word->prev[0]->subword) == 0 ||
+		 strcmp("…", word->prev[0]->subword) == 0 ||
+		 strcmp("?", word->prev[0]->subword) == 0 ||
+		 strcmp("!", word->prev[0]->subword) == 0 ||
+		 strcmp("？", word->prev[0]->subword) == 0 ||
+		 strcmp("！", word->prev[0]->subword) == 0)
+		return true;
+	if (in_afdict_class(dict, AFDICT_BULLETS, word->prev[0]->subword))
+		return true;
+	if (in_afdict_class(dict, AFDICT_QUOTES, word->prev[0]->subword))
+		return true;
+
+	return false;
+}
+
+#define D_MS 6
+/*
+ * Split the given word "word" to morphemes.
+ * If unsplit_word is not NULL then issue alternatives.
+ * Else only check the word can split (to validate a spell guess).
+ */
+static bool morpheme_split(Sentence sent, Gword *unsplit_word, const char *word)
+{
+	bool word_can_split;
+
+	if (0 < AFCLASS(sent->dict->affix_table, AFDICT_MPRE)->length)
+	{
+		word_can_split = mprefix_split(sent, unsplit_word, word);
+		lgdebug(+D_MS, "Tried mprefix_split word=%s can_split=%d\n",
+		        word, word_can_split);
+	}
+	else
+	{
+		word_can_split = suffix_split(sent, unsplit_word, word);
+		lgdebug(+D_MS, "Tried to split word=%s can_split=%d\n",
+		        word, word_can_split);
+
+		/* XXX WS_FIRSTUPPER marking is missing here! */
+		if ((NULL != unsplit_word) && is_utf8_upper(word, sent->dict->lctype) &&
+		    is_capitalizable(sent->dict, unsplit_word) &&
+		    !(unsplit_word->status & (WS_SPELL|WS_RUNON)))
+		{
+			int downcase_size = strlen(word)+MB_LEN_MAX+1;
+			char *const downcase = alloca(downcase_size);
+
+			downcase_utf8_str(downcase, word, downcase_size, sent->dict->lctype);
+			word_can_split |=
+				suffix_split(sent, unsplit_word, downcase);
+			lgdebug(+D_MS, "Tried to split lc=%s now can_split=%d\n",
+			        downcase, word_can_split);
+		}
+	}
+
+	return word_can_split;
+}
+
+#if defined HAVE_HUNSPELL || defined HAVE_ASPELL
+static bool is_known_word(Sentence sent, const char *word)
+{
+	return (dict_has_word(sent->dict, word) ||
+	        morpheme_split(sent, NULL, word));
+}
+
+/**
+ * Try to spell guess an unknown word, and issue the results as alternatives.
+ * There are two kind of guesses:
+ * - Separating run-on words into an exact combination of words, usually 2.
+ * - Find similar words. These are limited to use_spell_guess alternatives.
+ *
+ * Return true if corrections have been issued, else false.
+ *
+ * Notes:
+ * 1. spellcheck_suggest(), which is invoked by this function, returns
+ * guesses for words containing digits (including words consisting of digits
+ * only). However, this doesn't cause a problem because this function is not
+ * invoked for such words (since they are considered a proper name).
+ *
+ * 2. A lowercase word can be spell-corrected to an uppercase word.
+ * FIXME? Should we allow that only if the lowercase version of the
+ * corrected word is the same?
+ */
+static bool guess_misspelled_word(Sentence sent, Gword *unsplit_word,
+                                  Parse_Options opts)
+{
+	Dictionary dict = sent->dict;
+	int runon_word_corrections = 0;
+	int num_guesses = 0;
+	int j, n;
+	char *sp = NULL;
+	const char *wp;
+	char **alternates = NULL;
+	const char *word = unsplit_word->subword;
+
+	/* If the spell-checker knows about this word, and we don't ...
+	 * Dang. We should fix it someday. Accept it as such. */
+	if (spellcheck_test(dict->spell_checker, word)) return false;
+
+	/* Else, ask the spell-checker for alternate spellings
+	 * and see if these are in the dict. */
+	n = spellcheck_suggest(dict->spell_checker, &alternates, word);
+	if (verbosity_level(+D_SW))
+	{
+		lgdebug(0, "spellcheck_suggest for %s:\\", word);
+		if (0 == n)
+			lgdebug(0, " (nothing)\n");
+		else
+			lgdebug(0, "\n\\");
+
+		for (j=0; j<n; j++)
+		{
+			if (n-1 != j)
+				lgdebug(0, "- %s\n\\", alternates[j]);
+			else
+				lgdebug(0, "- %s\n", alternates[j]);
+		}
+	}
+	/* The spell-checker guess list may include a mix of run-on and single
+	 * word corrections. We use all the run-on splits first, then we use
+	 * up to opts->use_spell_guess single-word guesses. */
+	for (int runon = 1; runon >=0; runon--)
+	{
+		for (j=0; j<n; j++)
+		{
+			Gword *altp;
+
+			if (alternates[j][0] == '\0') continue; /* Already handled. */
+			sp = strchr(alternates[j], ' ');
+			if (sp)
+			{
+				/* Run-on words.
+				 * It may be 2 run-on words or more. Loop over all.
+				 */
+				const char **runon_word = NULL;
+				bool unknown = false;
+
+				wp = alternates[j];
+				do
+				{
+					*sp = '\0';
+					unknown |= !is_known_word(sent, wp);
+					altappend(sent, &runon_word, wp);
+					wp = sp+1;
+					sp = strchr(wp, ' ');
+				} while (sp);
+				unknown |= !is_known_word(sent, wp);
+				altappend(sent, &runon_word, wp);
+				if (!unknown)
+				{
+					altp =
+						issue_word_alternative(sent, unsplit_word, "RO", 0,NULL,
+						                       altlen(runon_word),runon_word, 0,NULL);
+					for_word_alt(sent, altp, set_word_status,
+					             (unsigned int []){WS_RUNON});
+					runon_word_corrections++;
+				}
+				free(runon_word);
+				alternates[j][0] = '\0'; /* Mark it as already handled. */
+			}
+			else
+			{
+				if (runon == 1) continue;
+				/* A spell guess.
+				*/
+				if (is_known_word(sent, alternates[j]))
+				{
+					wp = alternates[j];
+					altp = issue_word_alternative(sent, unsplit_word,
+					                              REPLACEMENT_MARK "SP", 0,NULL,
+					                              1,&wp, 0,NULL);
+					for_word_alt(sent, altp, set_word_status,
+					             (unsigned int[]){WS_SPELL});
+					num_guesses++;
+				}
+				//else prt_error("Debug: Spell guess '%s' ignored\n", alternates[j]);
+
+				if (num_guesses >= opts->use_spell_guess) break;
+			}
+		}
+	}
+	if (alternates) spellcheck_free_suggest(dict->spell_checker, alternates, n);
+
+	return ((num_guesses > 0) || (runon_word_corrections > 0));
+}
+#endif /* HAVE_HUNSPELL */
+
+static bool matchspan_fixed(const Afdict_class *mpunc, const char *w,
+                            int *start, int *end)
+{
+	const char *wend = &w[strlen(w)];
+
+	for (int i = 0;  i < mpunc->length - mpunc->Nregexes; i++)
+	{
+		const char *affix = mpunc->string[i];
+		int f_start, f_end;
+
+		/* Offset 1 to disallow split at word start. */
+		for (f_start = 1; w + f_start <  wend; f_start++)
+		{
+			/* Find the bare affix length. */
+			size_t sz = strcspn(affix, subscript_mark_str());
+
+			f_end = f_start + sz;
+			if (w + f_end > wend)
+				break; /* at end position or doesn't fit */
+
+			if (0 == strncmp(w + f_start, affix, sz))
+			{
+				*start = f_start;
+				*end = f_end;
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+/**
+ * Split \p w according to fixed strings (\p rnum < 0) or the regex number
+ * \p rnum (starts by 0).
+ *
+ * If LPUNC, RPUNC and MPUNC have an overlap in their affixes,
+ * separate_word() may generate a lot of alternatives by re-splitting,
+ * a thing that causes a high parsing overhead for long sentences,
+ * This is especially happens if split_mpunc() is allowed to
+ * split at the start and the end of the word.
+ *
+ * To solve that, for now disallow such matches.
+ * This covers the case of regex zero-matches at word start and end,
+ * that are useless anyway.
+ */
+static bool mpunc_find(const Afdict_class *mpunc, int rnum, const char *w,
+                       int *start, int *end)
+{
+	bool rc;
+	if (rnum < 0)
+		rc = matchspan_fixed(mpunc, w, start, end);
+	else
+		rc = matchspan_regex(mpunc->regex[rnum], w, start, end);
+
+	/* Disallow matches at word start and end. */
+	if (unlikely(rc) && (unlikely(*start == 0) || unlikely(w[*end] == '\0')))
+	    return false;
+
+	return rc;
+}
+
+static void prt_debug_mpunc(const char *label, const Afdict_class *mpunc,
+                            int rnum, const char *w, int start, int end)
+{
+	if (verbosity_level(+D_UN))
+	{
+		if (label != NULL)
+			prt_error("%s: ", label);
+		if (rnum >= 0)
+			prt_error("regex=/%s/ ", mpunc->regex[rnum]->pattern);
+		prt_error("matched \"%.*s\" in \"%s\" at [%d, %d)\n",
+		          end-start, w+start, w, start, end);
+	}
+}
+
+/*
+ * Split a word according to a token (fixed one or regex) in the MPUNC list.
+ * The token can also be at the start or end of the word.
+ * Splitting on zero-match is experimental (remove if not needed).
+ */
+static int split_mpunc(Sentence sent, const char *word, stripped_t split)
+{
+	const Dictionary afdict = sent->dict->affix_table;
+	if (NULL == afdict) return 0;
+	if (utf8_strlen(word) <= 2) return 0; /* cannot split 1 and 2 characters */
+
+	const Afdict_class *mpunc = AFCLASS(afdict, AFDICT_MPUNC);
+	int Nsplit = 0;
+
+	while(*word != '\0')
+	{
+#define NO_MATCH INT_MAX
+		int start = NO_MATCH, end = 0;
+		int matched_rnum = NO_MATCH;
+
+		/* rnum=-1 tries the fixed mpunc strings. */
+		for (int rnum = -1;  rnum < mpunc->Nregexes; rnum++)
+		{
+			int ms, me;
+			if (unlikely(mpunc_find(mpunc, rnum, word, &ms, &me)))
+			{
+				/* Select the earlier match, or in the same position but longer. */
+				if ((ms < start) || ((ms == start) && (me > end)))
+				{
+					start = ms;
+					end = me;
+					matched_rnum = rnum;
+				}
+				prt_debug_mpunc((matched_rnum == rnum) ? "Selected tmp":"Neglected",
+				                mpunc, rnum, word, start, end);
+			}
+		}
+
+		if (start == NO_MATCH) break; /* no matches at all */
+		prt_debug_mpunc("Found", mpunc, matched_rnum, word, start, end);
+
+		const char *affix;
+		if (unlikely(start == end))
+		{
+			affix = NULL; /* zero-match */
+		}
+		else
+		{
+			char *tmp = strndupa(word + start, end - start);
+			affix = string_set_add(tmp, sent->string_set);
+		}
+
+		if (start != 0)
+		{
+			if (Nsplit >= MAX_STRIP-1) goto max_strip_ovfl;
+
+			char *tmp = strndupa(word, start);
+			split[Nsplit++] = string_set_add(tmp, sent->string_set);
+		}
+
+		if (likely(affix != NULL)) /* likely since zero-match is unlikely. */
+		{
+			if (Nsplit >= MAX_STRIP-1) goto max_strip_ovfl;
+			split[Nsplit++] = affix;
+		}
+
+		word += end;
+	}
+
+	if (unlikely(Nsplit > 0) && (*word != '\0'))
+		split[Nsplit++] = string_set_add(word, sent->string_set);
+
+	return Nsplit;
+
+max_strip_ovfl:
+	lgdebug(+D_SW, "Too many tokens (>%d)\n", MAX_STRIP);
+	return 0;
+}
+
+/**
+ * Strip off punctuation, etc. on the left-hand side.
+ */
+static const char *strip_left(Sentence sent, const char * w,
+                       stripped_t stripped,
+                       size_t *n_stripped)
+{
+	const Dictionary afdict = sent->dict->affix_table;
+	if (NULL == afdict) return (w);
+
+	const Afdict_class *lpunc = AFCLASS(afdict, AFDICT_LPUNC);
+	size_t l_strippable = lpunc->length;
+	size_t i;
+
+	*n_stripped = 0;
+
+	do
+	{
+		size_t rnum = 0;
+		for (i = 0; i < l_strippable; i++)
+		{
+			bool match_found = false;
+			const char *affix;
+			size_t sz;
+
+			if (i < l_strippable - lpunc->Nregexes)
+			{
+				affix = lpunc->string[i];
+				/* Find the bare affix length. */
+				sz = strcspn(affix, subscript_mark_str());
+
+				/* The remaining word is too short for a possible match */
+				if (strlen(w) < sz) continue;
+
+				match_found = (strncmp(w, affix, sz) == 0);
+			}
+			else
+			{
+				int start, end;
+				match_found = matchspan_regex(lpunc->regex[rnum], w, &start, &end);
+				if (unlikely(match_found && start != 0))
+				{
+					lgdebug(+D_UN, "/%s/ matches \"%s\" not at string start: "
+					        "[%d, %d)\n", lpunc->regex[rnum]->pattern, w,
+					        start, end);
+					match_found = false;
+				}
+				if (match_found)
+				{
+					sz = end - start;
+					affix = string_set_add(strndupa(w, sz), sent->string_set);
+				}
+				rnum++;
+			}
+
+			if (match_found)
+			{
+				lgdebug(+D_UN, "w='%s' found lpunc '%s'\n", w, affix);
+				stripped[(*n_stripped)++] = affix;
+				w += sz;
+				break;
+			}
+		}
+	/* Note: MAX_STRIP-1, in order to leave room for adding the
+	 * remaining word in separate_word(). */
+	} while ((i != l_strippable) && (*n_stripped < MAX_STRIP-1));
+
+	return (w);
+}
+
+/**
+ * Split off punctuation and units from the right.
+ *
+ * Comments from a previous rewrite try of right stripping, not exactly applied
+ * to the current method but discuss some relevant problems.
+ * ---
+ * FIXME: Adapt and move to separate_word().
+ * Punctuation and units are removed from the right-hand side of a word,
+ * one at a time, until the stem is found in the dictionary; then the
+ * stripping stops.  That is, the first dictionary hit wins. This makes
+ * sense for punctuation and units, but wouldn't work for morphology
+ * in general.
+ *
+ * The only thing allowed to precede a units suffix is a number. This
+ * is so that strings such as "12ft" (twelve feet) are split, but words
+ * that accidentally end in "ft" are not split (e.g. "Delft blue")
+ * It is enough to ensure that the string starts with a digit.
+ *
+ * Multiple passes allow for constructions such as 12sq.ft. That is,
+ * first, "ft." is stripped, then "sq." is stripped, then "12" is found
+ * in the dict.
+ *
+ * This code is incredibly delicate and fragile. For example, it needs
+ * to parse "November 17th, 1771" with the comma stripped, the 17th
+ * matched by a regex, but not get a units split for h, i.e. not get
+ * the "17t h" split where h==hours-unit.
+ *
+ * It must also parse "7grams," with the comma split, the s in grams
+ * NOT matched by S-WORD regex.
+ *
+ * Also, 7am must split, even though there's a regex that matches
+ * this (the HMS-TIME regex).
+ *
+ * However, do NOT strip "sin." into "s in." (seconds, inches)
+ * or "mold." into "mol d ." (chemistry mol, dioptre)
+ * or "call." int "cal l ." (calorie litre)
+ * Here, the period means that "sin." is not in the dict.
+ *
+ * Finally, it must strip the punctuation off of words that are NOT
+ * in the dictionary, but will later be split into morphemes, for
+ * example, in Lithuanian: "Skaitau knygą."  The period must come off.
+ *
+ * Basically, don't fuck with this code, unless you run the full
+ * set of units sentences in 4.0.fixes.batch.
+ *
+ * Perhaps someday, improved morphology handling will render this code
+ * obsolete. But don't your breath: the interplay between morphology
+ * and regex is also quite nasty.
+ * ---
+ *
+ * The classnum parameter is the affix class of strings to strip.
+ * The rootdigit parameter adds a check that the root ends with a digit.  It is
+ * used when stripping units, so we don't strip units names off potentially real
+ * words.
+ *
+ * w points to the string starting just to the right of any left-stripped
+ * characters.
+ *
+ * n_stripped is the index of the stripped array, consisting of strings
+ * stripped off.
+ *
+ * The stripped[0][] elements contain the unsubscripted word parts -
+ * stripped[0][0] is the first string stripped off, etc.
+ * The stripped[1..MAX_STRIP_ALT-1][] elements are subscripted alternatives
+ * (for the case of units with multiple identical base parts but different
+ * subscripts).
+ *
+ * When it breaks out of this loop, n_stripped will be the number of strings
+ * stripped off. It is returned through the parameter. A pointer to one
+ * character after the end of the remaining word is returned through the
+ * parameter wend.
+ *
+ * The function returns true if an affix has been stripped (even if it
+ * adjusts n_stripped back to 0 if the root was null), else false.
+ *
+ * p is a mark of the invocation position, for debugging.
+ */
+static bool strip_right(Sentence sent,
+                        const char *w,
+                        const char **wend,
+                        stripped_t stripped[MAX_STRIP_ALT],
+                        size_t *n_stripped,
+                        afdict_classnum classnum,
+                        bool rootdigit,
+                        int p)
+{
+	const Dictionary dict = sent->dict;
+	const Dictionary afdict = dict->affix_table;
+	if (NULL == afdict) return false;
+
+	if (*n_stripped >= MAX_STRIP-1)
+		return false;
+
+	const char * temp_wend = *wend;
+	assert(temp_wend>w, "Unexpected empty-string word");
+	char *word = alloca(temp_wend-w+1);
+
+	Afdict_class *rword_list = AFCLASS(afdict, classnum);
+	size_t l_strippable = rword_list->length;
+	const char * const * rword = rword_list->string;
+
+	size_t sz;
+	size_t nrs = 0;
+	size_t i;
+
+	do
+	{
+		size_t altn = 0;
+		size_t rnum = 0;
+
+		for (i = 0; i < l_strippable; i++)
+		{
+			if (i < l_strippable - rword_list->Nregexes)
+			{
+				const char *t = rword[i];
+
+				/* Find the bare affix length. */
+				size_t len = strcspn(t, subscript_mark_str());
+
+				/* The remaining word is too short for a possible match */
+				if ((temp_wend-w) < (int)len) continue;
+
+				if (strncmp(temp_wend-len, t, len) == 0)
+				{
+					if (0 == altn)
+					{
+						lgdebug(+D_UN, "%d: %s: w='%s' rword '%.*s' at stripped[0,%zu]\n",
+						        p, afdict_classname[classnum], temp_wend-len, (int)len, t, nrs);
+						stripped[1][*n_stripped+nrs] = NULL;
+						if (SUBSCRIPT_MARK == t[len])
+						{
+							/* stripped[0][] are the unsubscripted word parts. */
+							stripped[0][*n_stripped+nrs] =
+								string_set_add(strndupa(t, len), sent->string_set);
+						}
+						else
+						{
+							/* This is an unsubscripted token. We are not going to
+							 * have alternatives to it.*/
+							stripped[0][*n_stripped+nrs] = t;
+							nrs++;
+							temp_wend -= len;
+							break;
+						}
+						altn = 1;
+					}
+					/* The stripped[1..MAX_STRIP_ALT-1][] elements are subscripted. */
+					lgdebug(+D_UN, "%d: %s: w='%s' rword '%s' at stripped[%zu,%zu]\n",
+					        p, afdict_classname[classnum], temp_wend-len, t, altn, nrs);
+					stripped[altn][*n_stripped+nrs] = t;
+					if (altn < MAX_STRIP_ALT-1)
+						stripped[altn+1][*n_stripped+nrs] = NULL;
+
+					/* Note: rword_list is reverse-sorted by len. */
+					if ((i+1 < l_strippable) && (0 == strncmp(rword[i+1], rword[i], len)))
+					{
+						/* Next rword has same base word, different subscript.
+						 * Assign it in the next loop round as an alternative.
+						 * To that end altn is incremented but not nrs. */
+						altn++;
+						if (altn >= MAX_STRIP_ALT)
+						{
+							/* It is not supposed to happen...  */
+							lgdebug(+1, "Warning: Ignoring %s: Too many %.*s units (>%d)\n",
+							        rword[i], (int)len, rword[i], MAX_STRIP_ALT);
+							break;
+						}
+					}
+					else
+					{
+						nrs++;
+						temp_wend -= len;
+						break;
+					}
+				}
+			}
+			else if (classnum != AFDICT_UNITS)
+			{
+				int start, end;
+				word = strndupa(w, temp_wend - w);
+				bool match_found =
+					matchspan_regex(rword_list->regex[rnum], word, &start, &end);
+				if (unlikely(match_found && word[end] != '\0'))
+				{
+					lgdebug(+D_UN, "/%s/ matches \"%s\" not at string end: "
+					        "[%d, %d)\n",
+					        rword_list->regex[rnum]->pattern, word, start, end);
+					match_found = false;
+				}
+
+				if (match_found)
+				{
+					stripped[0][*n_stripped+nrs] =
+						string_set_add(word + start, sent->string_set);
+					stripped[1][*n_stripped+nrs] = NULL;
+					nrs++;
+					temp_wend -= end - start;
+					break;
+				}
+				rnum++;
+			}
+		}
+	} while ((i < l_strippable) && (temp_wend > w) && rootdigit &&
+	         (*n_stripped+nrs < MAX_STRIP));
+	assert(w <= temp_wend, "A word should never start after its end...");
+
+	sz = temp_wend-w;
+	if ((0 == sz) && (1 == nrs))
+		return false; /* No need to strip off anything. */
+
+	strncpy(word, w, sz);
+	word[sz] = '\0';
+
+	/* If there is a non-null root, we require that it ends with a number,
+	 * to ensure we stripped off all units. This prevents striping
+	 * off "h." from "20th.". Only the last byte is checked here. */
+	if (rootdigit && (sz > 0) && !isdigit((unsigned int)temp_wend[-1]))
+	{
+		lgdebug(+D_UN, "%d: %s: return FALSE; root='%s' (0x%02x is not a digit)\n",
+			 p, afdict_classname[classnum], word, (unsigned char)temp_wend[-1]);
+		return false;
+	}
+
+	lgdebug(+D_UN, "%d: %s: return %s; n_stripped=%zu+%zu, "
+	              "wend='%s' temp_wend='%s'\n",
+	        p, afdict_classname[classnum], (nrs>0)?"TRUE":"FALSE",
+	        *n_stripped, nrs, *wend, temp_wend);
+
+	*n_stripped += nrs;
+	*wend = temp_wend;
+	return nrs > 0;
+}
+
+/**
+ * Issue an alternative that starts with w and continue with stripped[].
+ * If wend is NULL, w is Null-terminated.
+ */
+static void issue_r_stripped(Sentence sent,
+                             Gword *unsplit_word,
+                             const char *w,
+                             const char *wend,
+                             const stripped_t r_stripped[],
+                             size_t n_stripped,
+                             const char *label)
+{
+	const size_t sz = (NULL==wend) ? strlen(w) : (size_t)(wend-w);
+	char *word;
+	const char **rtokens = NULL;
+	size_t ntokens = 0;
+	size_t i;
+	size_t altn = 0;
+	Gword *rstrip_alt;
+
+	if (0 != sz)
+	{
+		/* Issue the root word as the first token. */
+		word = strndupa(w, sz);
+		altappend(sent, &rtokens, word);
+		lgdebug(+D_SW, "Issue root word w='%s' (alt %s)\n", word, label);
+		ntokens++;
+	}
+
+	/* Reverse r_stripped, because the tokens got stripped from right to left. */
+	for (i = n_stripped-1; (ssize_t)i >= 0; i--)
+	{
+		lgdebug(+D_SW, "Issue r_stripped w='%s' at [0,%zu] (%s)\n",
+		        r_stripped[altn][i], i, label);
+		altappend(sent, &rtokens, r_stripped[altn][i]);
+		ntokens++;
+	}
+	rstrip_alt = issue_word_alternative(sent, unsplit_word, label,
+	                                    0,NULL, ntokens, rtokens, 0,NULL);
+
+	for_word_alt(sent, rstrip_alt, set_word_status,
+	             (unsigned int []){WS_INDICT|WS_REGEX});
+
+	/* Issue additional alternatives if exist.
+	 * The tokens are scanned from last to first because the original
+	 * alternative gets shortened by inserting the additional alternatives
+	 * (if scanned from first to last - for_word_alt() would not be able to
+	 * reach beyond the last insertion point). */
+	for (i = 0; i < n_stripped; i++)
+	{
+		unsigned int position = (int)(n_stripped - i - 1); /* Value destroyed. */
+
+		if (ntokens > n_stripped) position++; /* Account for a root word. */
+		Gword *add_alt = for_word_alt(sent, rstrip_alt, gword_by_ordinal_position,
+		                              &position);
+		if (NULL == add_alt)
+		{
+			lgdebug(+1, "Warning: Internal error - r_striped alt too short.\n");
+			return; /* Avoid a crash if this ever happens. */
+		}
+		add_alt->tokenizing_step = TS_DONE; /* Last tokenization step follows. */
+
+		char *replabel = NULL; /* GCC: may be used uninitialized. */
+		if (NULL != r_stripped[1][i])
+		{
+			/* We are going to issue a subscripted word which is not a
+			 * substring of its unsplit_word. For now, the token position
+			 * computation code needs an indication for that. */
+			replabel = strdupa(label);
+			replabel[0] = REPLACEMENT_MARK[0];
+		}
+		for (size_t n = 1; n < MAX_STRIP_ALT; n++)
+		{
+			if (NULL == r_stripped[n][i]) break;
+
+			lgdebug(+D_SW, "Issue r_stripped w='%s' at [%zu,%zu] (%s)\n",
+			        r_stripped[n][i], n, i, replabel);
+			Gword *altp = issue_word_alternative(sent, add_alt, replabel,
+			                                  0,NULL, 1,&r_stripped[n][i], 0,NULL);
+			tokenization_done(sent, altp); /* ... since it is subscripted */
+		}
+	}
+
+	altfree(rtokens);
+}
+
+static void issue_dictcap(Sentence sent, bool is_cap,
+                          Gword *unsplit_word, const char *word)
+{
+	const char *dictcap[2];
+	Gword *altp;
+
+	dictcap[0] = is_cap ? CAP1st : CAPnon;
+	dictcap[1] = word;
+	lgdebug(+D_SW, "Adding %s word=%s RE=%s\n", dictcap[0], word,
+	        NULL == unsplit_word->regex_name ? "" : unsplit_word->regex_name);
+	altp = issue_word_alternative(sent, unsplit_word, REPLACEMENT_MARK "dictcap",
+											0,NULL, 2,dictcap, 0,NULL);
+
+	if (NULL == altp)
+	{
+		prt_error("Warning: Word %s: Internal error: Issuing %s failed\n",
+		          dictcap[1], dictcap[0]);
+		return;
+	}
+	/* Set the dictcap[0] word fields */
+	altp->status |= WS_INDICT;       /* already checked to be in the dict */
+	altp->morpheme_type = MT_FEATURE;
+	altp->tokenizing_step = TS_DONE; /* no further tokenization */
+
+	/* Set the alternative word fields. */
+	if(is_cap && (NULL != unsplit_word->regex_name))
+	{
+		/* This is the uc word. */
+		altp->next[0]->status |= WS_REGEX;
+		altp->next[0]->regex_name = unsplit_word->regex_name;
+		/* issue_word_alternative() will mark it as TS_DONE because it appears in
+		 * an alternative of itself. */
+	}
+	else
+	{
+		/* This is the lc version. The original word can be restored later, if
+		 * needed, through the unsplit word. */
+		altp->status |= WS_FIRSTUPPER;
+	}
+}
+
+/* r_stripped debug printout */
+static const char *print_rev_word_array(Sentence sent, const char **w,
+                                        size_t size)
+{
+	dyn_str *s = dyn_str_new();
+	int i;
+	const char *r;
+
+	for (i = size - 1; i >= 0; i--)
+		append_string(s, "[%d]='%s'%s", i, w[i], i>0 ? "," : "");
+
+	r = string_set_add(s->str, sent->string_set);
+	dyn_str_delete(s);
+	return r;
+}
+
+/**
+ * Check if the word is capitalized according to the regex definitions.
+ * XXX Not nice - try to avoid the need of using it.
+ */
+static bool is_re_capitalized(const char *regex_name)
+{
+	return ((NULL != regex_name) && (NULL != strstr(regex_name, "CAPITALIZED")));
+}
+
+/**
+ * Separate a word to subwords in all the possible ways.
+ * unsplit_word is the current Wordgraph word to be separated to subwords.
+ * This function splits up the word if necessary, and calls
+ * "issue_word_alternatives()" on each of the resulting parts ("subwords"),
+ * creating an "alternative" to the original unsplit_word.
+ *
+ * This is used to, e.g, split Russian words into stem+suffix, issuing a
+ * separate subword for each.  In addition, there are many English
+ * constructions that need splitting:
+ *
+ * 86mm  -> 86 + mm (millimeters, measurement)
+ * $10   ->  $ + 10 (dollar sign plus a number)
+ * Surprise!  -> surprise + !  (pry the punctuation off the end of the word)
+ * you've   -> you + 've  (undo contraction, treat 've as synonym for 'have')
+ *
+ * The original separate_word() function directly created the 2D-word-array used
+ * by the parser. This version of separate_word() is a rewrite that creates a
+ * word graph, referred in the comments as Wordgraph. It is later converted to
+ * the said 2D-word-array by flatten_wordgraph().
+ *
+ * The current separate_word() code is still too similar to the old one, even
+ * though some principles of operation are radically different: the separated
+ * subwords are now put in a central word queue, from which they are pulled out
+ * one by one. If a word is marked by TS_DONE, it will be removed from
+ * the word queue without further processing.
+ *
+ * The function gets each word in the queue, separates it to subwords and create
+ * alternatives from each such separation, until all the separating
+ * possibilities are exhausted.
+ *
+ * FIXME: The old code, although working, is convoluted and contains redundant
+ * parts. It needs much cleanup efforts, also to make it more flexible and
+ * efficient, and at the same time prevent extra splitting (i.e. prevent issuing
+ * alternatives which create graph paths with the same sequence of subwords as
+ * existing parallel graph paths).
+ * A test case: By the '50s, he was very prosperous.
+ *
+ * XXX This function is being rewritten (work in progress).
+ */
+static void separate_word(Sentence sent, Gword *unsplit_word, Parse_Options opts)
+{
+	Dictionary dict = sent->dict;
+	bool word_is_known = false;
+	bool word_can_split;
+	bool word_can_lrmsplit = false;  /* This is needed to prevent spelling on
+	                                  * compound subwords, like "Word." while
+	                                  * still allowing capitalization handling
+	                                  * and regex match. */
+	bool lc_word_is_in_dict = false;
+	bool stripped;
+	const char *wp;
+	const char *temp_wend;
+
+	size_t n_stripped = 0;
+	stripped_t x_stripped;   /* these were stripped from the left/middle */
+
+	/* For units alternative */
+	const char *units_wend = NULL;       /* end of string consisting of units */
+	size_t units_n_stripped = 0;
+
+	size_t sz = strlen(unsplit_word->subword);
+	const char *word = unsplit_word->subword;
+	const char *wend = &unsplit_word->subword[sz];
+
+	/* Dynamic allocation of working buffers. */
+	int downcase_size = sz+MB_LEN_MAX+1; /* pessimistic max. size of dc buffer */
+	char *const downcase = alloca(downcase_size);  /* downcasing buffer */
+	char *const temp_word = alloca(downcase_size); /* tmp word buffer */
+	char *const seen_word = alloca(downcase_size); /* loop-prevention buffer */
+
+	downcase[0] = '\0';
+
+	lgdebug(+D_SW, "Processing word: '%s'\n", word);
+
+	if (dict_has_word(dict, word))
+	{
+		lgdebug(+D_SW, "0: Adding '%s' as is, before split tries, status=%s\n",
+		        word, gword_status(sent, unsplit_word));
+		issue_word_alternative(sent, unsplit_word, "W", 0,NULL, 1,&word, 0,NULL);
+		unsplit_word->status |= WS_INDICT;
+		word_is_known = true;
+
+		if (IS_GENERATION(sent->dict) && is_macro(word))
+			unsplit_word->tokenizing_step = TS_DONE;
+	}
+
+	if (unsplit_word->status & (WS_SPELL|WS_RUNON) ||
+	    (unsplit_word->tokenizing_step == TS_DONE))
+	{
+		/* The word is a result of spelling, or is a dictionary macro, so it
+		 * doesn't need right/left stripping. Skip it. */
+	}
+	else
+	{
+		if ((MT_CONTR == unsplit_word->morpheme_type))
+		{
+			/* The word is the contracted part of a contraction. It was most
+			 * probably been marked as dict word by the check above (unless there
+			 * is a definition error and it is only PRE or SUF without being in the
+			 * dict).
+			 * It should also not pass any more handling, so return here.
+			 * Especially it should not pass right-strip. Else y' gets split to
+			 * y ' and 'll gets split as units to ' l l
+			 * FIXME This prevents separating double contraction (that still may
+			 * not be done even otherwise).
+			 * http://en.wiktionary.org/wiki/Category:English_double_contractions*/
+			if (!word_is_known)
+			{
+				/* Note: If we are here it means dict->affix_table is not NULL. */
+				prt_error("Warning: Contracted word part %s is in '%s/%s' "
+				          "but not in '%s/%s'\n", word,
+				          dict->lang, dict->affix_table->name,
+				          dict->lang, dict->name);
+			}
+			return;
+		}
+
+		/*
+		 * This is essentially the old LR stripping code, from the pre-Wordgraph
+		 * version. It still seems to work fine.  Work should be done here in
+		 * order to simplify it.
+		 */
+
+		wp = strip_left(sent, word, x_stripped, &n_stripped);
+		if (wp != word)
+		{
+			/* If n_stripped exceed max, the "word" is most likely includes a long
+			 * sequence of periods.  Just accept it as an unknown "word",
+			 * and move on.
+			 * FIXME: Word separation may still be needed, e.g. for a table of
+			 * contents:
+			 * ............................something
+			 * FIXME: "return" here prevents matching a regex.
+			 */
+			if (n_stripped >= MAX_STRIP-1)
+			{
+				lgdebug(+D_SW, "Left-strip of >= %d tokens\n", MAX_STRIP-1);
+				return; /* XXX */
+			}
+
+			if ('\0' != *wp)
+				x_stripped[n_stripped++] = wp;
+
+			issue_word_alternative(sent, unsplit_word, "rL",
+			                       0,NULL, n_stripped,x_stripped, 0,NULL);
+
+			if ('\0' == *wp)
+			{
+				if (n_stripped == 1)
+				{
+					lgdebug(+D_SW, "1: Word '%s' s a single token - done\n",
+					        unsplit_word->subword);
+					return;
+				}
+				/* The token consists entirely of left-punctuations. */
+				lgdebug(+D_SW, "1: Word '%s' consists of %zu left-puncts - "
+				        "continue for possible regex alternative\n",
+						  unsplit_word->subword, n_stripped);
+			}
+
+			n_stripped = 0;
+			word_can_lrmsplit = true;
+		}
+
+		lgdebug(+D_SW, "1: Continue with word %s status=%s\n",
+		        word, gword_status(sent, unsplit_word));
+
+		/* Strip off punctuation and units, etc. on the right-hand side.  Try
+		 * rpunc, then units, then rpunc, then units again, in a loop. We do this
+		 * to handle expressions such as 12sqft. or 12lbs. (notice the period at
+		 * end). That is, we want to strip off the "lbs." with the dot, first,
+		 * rather than stripping the dot as punctuation, and then coming up
+		 * empty-handed for "sq.ft" (without the dot) in the dict.  But if we are
+		 * NOT able to strip off any units, then we try punctuation, and then
+		 * units. This allows commas to be removed (e.g.  7grams,). */
+
+		stripped_t r_stripped[MAX_STRIP_ALT];
+
+		seen_word[0] = '\0';
+		do
+		{
+			int temp_n_stripped;
+			/* First, try to strip off a single punctuation, typically a comma or
+			 * period, and see if the resulting word is in the dict (but not the
+			 * regex). This allows "sin." and "call." to be recognized. If we don't
+			 * do this now, then the next stage will split "sin." into
+			 * seconds-inches, and "call." into calories-liters. */
+			temp_n_stripped = n_stripped;
+			temp_wend = wend;
+			stripped = strip_right(sent, word, &wend, r_stripped, &n_stripped,
+			                       AFDICT_RPUNC, /*rootdigit*/false, 2);
+			if (stripped)
+			{
+				/* "wend" points to the end of the remaining word. */
+				sz = wend-word;
+				strncpy(temp_word, word, sz);
+				temp_word[sz] = '\0';
+
+				/* If the resulting word is in the dict, we are done. */
+				if (dict_has_word(dict, temp_word)) break;
+				/* Undo the check. */
+				wend = temp_wend;
+				n_stripped = temp_n_stripped;
+			}
+
+			/* Remember the results, for a potential alternative. */
+			units_wend = wend;
+			units_n_stripped = n_stripped;
+
+			/* Strip off all units, if possible. It is not likely that we strip
+			 * here a string like "in." which is not a unit since we require a
+			 * number before it when only a single component is stripped off. */
+			stripped = strip_right(sent, word, &wend, r_stripped, &n_stripped,
+			                       AFDICT_UNITS, /*rootdigit*/true, 3);
+			if (!stripped)
+			{
+				units_wend = NULL;
+				/* Try to strip off punctuation, typically a comma or period. */
+				stripped = strip_right(sent, word, &wend, r_stripped, &n_stripped,
+				                       AFDICT_RPUNC, /*rootdigit*/false, 4);
+			}
+
+			/* w points to the remaining word,
+			 * "wend" to the end of the word. */
+			sz = wend-word;
+			strncpy(temp_word, word, sz);
+			temp_word[sz] = '\0';
+
+			/* Avoid an infinite loop in case of a repeating unknown remaining word */
+			if (0 == strcmp(temp_word, seen_word)) break;
+			strcpy(seen_word, temp_word);
+
+		/* Any remaining dict word stops the right-punctuation stripping. */
+		} while (NULL == units_wend && stripped && (sz != 0) &&
+					!dict_has_word(dict, temp_word));
+
+		lgdebug(+D_SW, "After strip_right: n_stripped=(%s) "
+		        "word='%s' wend='%s' units_wend='%s' temp_word='%s'\n",
+		        print_rev_word_array(sent, r_stripped[0], n_stripped),
+		        word, wend, units_wend, temp_word);
+
+		/* If n_stripped exceed max, the "word" most likely includes a long
+		 * sequence of periods.  Just accept it as an unknown "word",
+		 * and move on.
+		 * FIXME: Word separation may still be needed, e.g. for a table of
+		 * contents:
+		 * 10............................
+		 */
+		if (n_stripped >= MAX_STRIP-1)
+		{
+			lgdebug(+D_SW, "Right-strip of >= %d tokens\n", MAX_STRIP-1);
+			return; /* XXX */
+		}
+
+		/* Check whether the <number><units> "word" is in the dict (including
+		 * regex). In such a case we need to generate an alternative. This happens
+		 * if it is a part number, like "1234-567A".
+		 */
+
+		if (units_n_stripped && (NULL != units_wend) && (0 != units_wend-word))
+		{
+			/* units found */
+			sz = units_wend-word;
+			strncpy(temp_word, word, sz);
+			temp_word[sz] = '\0';
+
+			if (dictionary_word_is_known(dict, temp_word))
+			{
+				issue_r_stripped(sent, unsplit_word, temp_word, NULL,
+										 r_stripped, units_n_stripped, "rR2");
+				word_can_lrmsplit = true;
+			}
+		}
+
+
+		/* Add the strip result as an alternative if one of these conditions is
+		 * true:
+		 * - If the root word (temp_word) is known.
+		 * - If the unsplit_word is unknown. This happens with an unknown word
+		 *   that has punctuation after it. */
+		if (n_stripped > 0)
+		{
+			sz = wend-word;
+			strncpy(temp_word, word, sz);
+			temp_word[sz] = '\0';
+
+			if (!dictionary_word_is_known(dict, unsplit_word->subword) ||
+			    (0 == sz) || dictionary_word_is_known(dict, temp_word))
+			{
+				issue_r_stripped(sent, unsplit_word, temp_word, NULL,
+										 r_stripped, n_stripped, "rR3");
+				word_can_lrmsplit = true;
+			}
+		}
+	}
+
+	n_stripped = split_mpunc(sent, word, x_stripped);
+	if (n_stripped > 0)
+	{
+		issue_word_alternative(sent, unsplit_word, "M", 0,NULL,
+		                       n_stripped,x_stripped, 0,NULL);
+		word_can_lrmsplit = true;
+	}
+
+	lgdebug(+D_SW, "2: Continue with word=%s can_lrmsplit=%d status=%s\n",
+	        word, word_can_lrmsplit, gword_status(sent, unsplit_word));
+
+	/* Generate random morphology */
+	if ((dict->affix_table && dict->affix_table->anysplit) && !word_can_lrmsplit)
+		anysplit(sent, unsplit_word);
+
+	/* OK, now try to strip affixes. */
+	word_can_split = morpheme_split(sent, unsplit_word, word);
+
+	/* If the word is unknown, then try to guess its category by regexes.
+	 * A word that cannot split is considered known, unless it is a contraction,
+	 * in which case we need a regex for things like 1960's.
+	 * The first regex which matches (if any) is used.
+	 * An alternative consisting of the word has already been generated. */
+	if (!word_is_known && (!word_can_split || is_contraction_word(dict, word)))
+	{
+		regex_guess(dict, word, unsplit_word);
+		/* Even if a regex matches, don't set word_is_known=true yet. */
+	}
+
+	lgdebug(+D_SW, "After split step, word=%s can_split=%d is_known=%d RE=%s\n",
+	        word, word_can_split, word_is_known,
+	        (NULL == unsplit_word->regex_name) ? "" : unsplit_word->regex_name);
+
+	/* FIXME: Handling of capitalized words that are a result of spelling. */
+	if (is_utf8_upper(word, dict->lctype))
+	{
+		if (!test_enabled("dictcap"))
+		{
+			/** Hard-coded English-centric capitalization handling.
+			 *
+			 * FIXME: Capitalization handling should be done using the dict.
+			 *
+			 * If the word is capitalized, then issue as alternatives:
+			 * - Issue its lowercase version if it is in a capitalizable
+			 *   position and also it is in the dict.
+			 * - Issue it (capitalized) too as a word to regex (so the
+			 *   capitalized-words regex disjuncts will be used), in these
+			 *   conditions (cumulative):
+			 *   -- It could not be split (else capitalization has been
+			 *      handled XXX).
+			 *   -- It is not in the dict (it has already been issued in
+			 *      that case).
+			 *   -- It is not in a capitalizable position in the sentence.
+			 *   -- Its lowercase version is in the dict file (not regex) and
+			 *      it is an entity (checked capitalized) or a common entity
+			 *      (checked as lowercase).
+			 *
+			 *   Comments from a previous release:
+			 *
+			 * * Common entity (checked as lowercase): This allows common
+			 *   nouns and adjectives to be used for entity names: e.g. "Great
+			 *   Southern Union declares bankruptcy", allowing Great to be
+			 *   capitalized, while preventing an upper-case "She" being used
+			 *   as a proper name in "She declared bankruptcy".
+			 *
+			 * * Entity (checked capitalized): We need to *add* Sue.f (female
+			 *   name Sue) even though sue.v (the verb "to sue") is in the
+			 *   dict.  So test for capitalized entity names.  FIXME: [ap]
+			 *   Since capitalized words which are in the dict file are now
+			 *   issued anyway as uppercase, and the capitalized-words regexes
+			 *   are not marked in the dict as entities, this may have effect
+			 *   only for capitalized words that match non-capitalized-words
+			 *   regexes that are marked as entities. I don't know about such,
+			 *   and if there are indeed no such regexes, it looks like the
+			 *   is_entity() check is redundant.  A test "is_entity" added
+			 *   below to check if there is any sentence in the batches that
+			 *   contradicts that.
+			 */
+			bool word_is_capitalizable = is_capitalizable(dict, unsplit_word);
+
+			if (word_is_capitalizable)
+			{
+				downcase_utf8_str(downcase, word, downcase_size, dict->lctype);
+				lc_word_is_in_dict = dict_has_word(dict, downcase);
+
+				if (lc_word_is_in_dict)
+				{
+					/* Issue the lowercase version of the word. */
+					Gword *lc;
+
+					wp = downcase;
+					lgdebug(+D_SW, "Adding lc=%s is_capitalizable=1\n", wp);
+					lc = issue_word_alternative(sent, unsplit_word, "LC",
+					                            0,NULL, 1,&wp, 0,NULL);
+					if (NULL == lc)
+					{
+						prt_error("Warning: Word %s: Internal error: Issuing lc failed\n",
+									 wp);
+						return;
+					}
+					/* This is the lc version. The original word can be restored
+					 * later, if needed, through the unsplit word. */
+					lc->status |= WS_FIRSTUPPER;
+				}
+				else /* for a comment */
+				{
+					/* If we are here, it is a capitalized word in a capitalized
+					 * position which its lowercase version is not in the dict file.
+					 * Should we try a regex match if the word is unknown? */
+				}
+			}
+
+			lgdebug(+D_SW, "Word=%s lc=%s in_dict=%d is_known=%d can_split=%d "
+			        "is_capitalizable=%d lc_is_in_dict=%d "
+			        "is_entity=%d is_common_entity=%d\n",
+			        word, downcase, !!(unsplit_word->status & WS_INDICT),
+			        word_is_known, word_can_split,
+			        word_is_capitalizable, lc_word_is_in_dict,
+			        is_entity(dict, word), is_common_entity(dict, downcase));
+
+			if (!word_can_split && !word_is_known &&
+				 (!word_is_capitalizable || (lc_word_is_in_dict &&
+					(is_common_entity(dict, downcase) || is_entity(dict, word)))))
+			{
+				/* Issue it (capitalized) too */
+				if ((NULL != unsplit_word->regex_name))
+				{
+					lgdebug(+D_SW, "Adding uc word=%s RE=%s\n", word,
+					        unsplit_word->regex_name);
+					issue_word_alternative(sent, unsplit_word, "REuc",
+					                       0,NULL, 1,&word, 0,NULL);
+					word_is_known = true;
+
+					if (test_enabled("is_entity") && is_entity(dict, word))
+						prt_error("is_entity(%s): %s\n", word, sent->orig_sentence);
+				}
+			}
+			word_is_known |= lc_word_is_in_dict;
+		}
+		else
+		{
+			/*
+			 * Experimental dictionary handling for capitalized words.
+			 */
+
+			if (!dict_has_word(dict, CAP1st) ||
+				 !dict_has_word(dict, CAPnon))
+			{
+				/* FIXME Move this check. Make it once. */
+				prt_error("Error: Missing " CAP1st "/" CAPnon "in the dict\n");
+				return;
+			}
+
+			/* - If the (uc) word is in the dict, it has already been issued.
+			 * - If the word is not a capitalized word according to the regex file,
+			 *   it also should not be issued, even if is_utf8_upper(word, dict),
+			 *   e.g Y'gonna or Let's. */
+			if (!(unsplit_word->status & WS_INDICT) &&
+			    is_re_capitalized(unsplit_word->regex_name))
+			{
+				issue_dictcap(sent, /*is_cap*/true, unsplit_word, word);
+			}
+
+			downcase_utf8_str(downcase, word, downcase_size, dict->lctype);
+			/* Issue the lc version if it is known.
+			 * FIXME? Issuing only known lc words prevents using the unknown-word
+			 * device for words in capitalizable position (when the word is a uc
+			 * version of an unknown word). */
+			if (dictionary_word_is_known(sent->dict, downcase))
+				issue_dictcap(sent, /*is_cap*/false, unsplit_word, downcase);
+
+			word_is_known = true; /* We could just return */
+		}
+	}
+
+	/* Handle regex match. This is done for words which are not in the dict
+	 * and cannot morpheme split.
+	 *
+	 * Contracted words, like 1960's should be tried - words that contain
+	 * punctuation are not going to match).
+	 *
+	 * However, capital LR-split words which their lc version is in the dict,
+	 * such as "As" (gets split to A s) shouldn't be tried here, as their
+	 * capitalization handling has already been handled before we arrived here,
+	 * and if a capital-word regex has not been issued there, we should prevent
+	 * issuing it here. */
+	if (!(word_is_known ||  lc_word_is_in_dict ||
+	      (word_can_split && !is_contraction_word(dict, word))))
+	{
+		if ((NULL != unsplit_word->regex_name))
+		{
+			lgdebug(+D_SW, "Adding word '%s' for regex, match=%s\n",
+			        word, unsplit_word->regex_name);
+			issue_word_alternative(sent, unsplit_word, "RE",
+			                       0,NULL, 1,&word, 0,NULL);
+
+		   word_is_known = true; /* make sure we skip spell guess */
+		}
+	}
+
+	word_is_known |= word_can_split;
+
+#if defined HAVE_HUNSPELL || defined HAVE_ASPELL
+	/* If the word is unknown, then it might be a run-on of two words or a
+	 * misspelled word. Ask the spell-checker to split the word, if possible,
+	 * and/or offer guesses.
+	 *
+	 * Do all of this only if the word is not a proper name, and if
+	 * spell-checking is enabled and spell-checker is specified. A word which
+	 * contains digits is considered a proper name (maybe of a part number).
+	 *
+	 * ??? Should we add spell guesses as alternatives in case:
+	 * 1. The word if not in the main dict but matches a regex.
+	 * 2. The word an unknown capitalized word.
+	 */
+	if (!word_can_lrmsplit && !word_is_known &&
+	    !contains_digits(word, dict->lctype) &&
+	    !is_proper_name(word, dict->lctype) &&
+	    opts->use_spell_guess && dict->spell_checker)
+	{
+		bool spell_suggest = guess_misspelled_word(sent, unsplit_word, opts);
+		lgdebug(+D_SW, "Spell suggest=%d\n", spell_suggest);
+	}
+#endif /* defined HAVE_HUNSPELL || defined HAVE_ASPELL */
+
+	lgdebug(+D_SW, "END: Word '%s' in_dict=%d is_known=%d status=%s\n",
+	        unsplit_word->subword, !!(unsplit_word->status & WS_INDICT),
+	        word_is_known, gword_status(sent, unsplit_word));
+#if 0
+	if (!word_is_known &&
+	    !(unsplit_word->status & (WS_INDICT|WS_REGEX)))
+		unsplit_word->status |= WS_UNKNOWN;
+#endif
+}
+
+/**
+ * Make the string 's' be the next word of the sentence.
+ *
+ * Do not issue the empty string.
+ *
+ * FIXME: We need it for now in order to initially populate the wordgraph.
+ */
+static Gword *issue_sentence_word(const Sentence sent, const char *const s)
+{
+	Gword *new_word;
+	Gword *last_word = sent->last_word;
+
+	assert(NULL!=last_word, "Start infrastructure subword is missing");
+	assert(NULL!=s, "subword must not be NULL");
+	assert('\0'!=s[0], "subword must not be an empty-string: "
+	                   "Last subword issued: '%s'", last_word->subword);
+
+	new_word = gword_new(sent, s);
+	new_word->unsplit_word = sent->wordgraph;
+	new_word->label = "S"; /* a sentence word */
+
+	gwordlist_append(&last_word->next, new_word);
+	gwordlist_append(&new_word->prev, last_word);
+
+	gwordqueue_add(sent, new_word);
+
+	return new_word;
+}
+
+static void add_gword(Sentence sent, const char *w, const char *wend,
+                               Morpheme_type morpheme_type)
+{
+	const size_t sz = (NULL == wend) ? strlen(w) : (size_t)(wend - w);
+	char *const word = alloca(sz+1);
+	Gword *new_word;
+
+	strncpy(word, w, sz);
+	word[sz] = '\0';
+
+	new_word = issue_sentence_word(sent, word);
+	new_word->morpheme_type = morpheme_type;
+	new_word->alternative_id = sent->wordgraph;
+	if (NULL != wend)
+	{
+		new_word->start = w;
+		new_word->end = wend;
+	}
+	if (MT_WORD != morpheme_type)
+	{
+		/* Skip tokenizing this word */
+		new_word->tokenizing_step = TS_DONE;
+		if (MT_WALL == morpheme_type)
+		{
+			new_word->status |= WS_INDICT;
+			if (MT_INFRASTRUCTURE == new_word->prev[0]->morpheme_type)
+				new_word->start = sent->orig_sentence;
+			else
+				new_word->start = sent->orig_sentence + strlen(sent->orig_sentence);
+			new_word->end = new_word->start;
+		}
+	}
+}
+
+/**
+ * Create the first node of the wordgraph.
+ * Its subword is the whole original sentence.
+ * It also serves as a leading dummy "word" for the sentence, like a "margin
+ * mark", in order to simplify the wordgraph pointer manipulation (no need to
+ * check for NULL "prev" pointer). The unsplit_word field is NULL only for the
+ * leading and trailing margin words.
+ */
+static void wordgraph_create(Sentence const sent)
+{
+	Gword *new_word;
+
+	assert(NULL==sent->last_word, "wordgraph exists");
+	new_word = gword_new(sent, sent->orig_sentence);
+
+	assert(NULL!=sent->orig_sentence, "Sentence exists");
+	assert(NULL==sent->wordgraph, "wordgraph exists");
+
+	sent->wordgraph = sent->last_word = new_word;
+	new_word->label = "D"; /* dummy word */
+	new_word->morpheme_type = MT_INFRASTRUCTURE;
+}
+
+/**
+ * Create a trailing dummy "word" for the sentence.
+ * It is a sentence "margin" trailing mark, in order to simplify the wordgraph
+ * pointer manipulation (no need to check for NULL "next" pointer).
+ * The unsplit_word field is NULL only for the margin words. */
+static void wordgraph_terminator(Sentence const sent)
+{
+	assert(NULL != sent->last_word, "No wordgraph");
+	add_gword(sent, "(T)", NULL, MT_INFRASTRUCTURE); /* cannot use "" */
+	sent->last_word->unsplit_word = NULL; /* no unsplit word */
+	sent->last_word->label = "D"; /* dummy word */
+	sent->last_word->tokenizing_step = TS_DONE; /* not to be tokenized */
+}
+
+// If TOLERATE_BAD_UTF is defined, then we will attempt to parse
+// sentences containing UTF-8 garbage, treating the garbage bytes
+// as individual words.  Else, just print an error, and punt.
+#define TOLERATE_BAD_UTF
+#ifdef TOLERATE_BAD_UTF
+	#define BAD_UTF { nb = 0; word_start ++; continue; }
+#else
+	#define BAD_UTF goto failure;
+#endif
+
+/**
+ * Split up the string in `sent->orig_sentence` into distinct words.
+ * The resulting word-sequence DAG is stored in the sent->word[]
+ * array.  (Its a DAG, because the splitting may not be unique).
+ * Returns true if all is well, false otherwise.
+ */
+/*
+ * linkgram (L-1.4): the sentence split into words in Lisp
+ * (src/tokenize.lisp), when SBCL has given its tokenizer with
+ * lg_set_tokenizer(); else by the C code below, as before (the C programs
+ * of tests/c, the oracle, never give it).  The Lisp tokenizer does what
+ * separate_sentence() and separate_word() do, with strip_left(),
+ * strip_right(), split_mpunc(), suffix_split() and the rest; the Wordgraph
+ * it builds is still C's, through issue_word_alternative() and the other
+ * functions lg_tok_*() at the end of this file.  It returns 1 or 0 as
+ * separate_sentence() returns true or false, or -1 to leave the sentence
+ * to the C code (a sentence that is not valid UTF-8).
+ */
+typedef int (*lg_tokenizer_fn)(Sentence sent);
+static lg_tokenizer_fn lisp_tokenizer = NULL;
+
+link_public_api(void) lg_set_tokenizer(lg_tokenizer_fn f);
+void lg_set_tokenizer(lg_tokenizer_fn f) { lisp_tokenizer = f; }
+
+bool separate_sentence(Sentence sent, Parse_Options opts)
+{
+	sent->lisp_tokenized = false;
+	sent->lisp_tokenizer_error = false;
+	Dictionary dict = sent->dict;
+
+	if (lisp_tokenizer != NULL)
+	{
+		sent->length = 0;
+		if (0 == sent->orig_sentence[0]) return false;
+		int rc = lisp_tokenizer(sent);
+		if (rc >= 0) return rc != 0 && !sent->lisp_tokenizer_error;
+		/* -1 (before anything was made): the C code below */
+	}
+
+	sent->length = 0;
+
+	// User might have passed in a zero-length string. In this case,
+	// an assert in wordgraph.c:31 will trigger. Do not want that.
+	if (0 == sent->orig_sentence[0]) return false;
+
+	wordgraph_create(sent);
+
+	if (dict->left_wall_defined)
+		add_gword(sent, LEFT_WALL_WORD, NULL, MT_WALL);
+
+	/* Reset the multibyte shift state to the initial state */
+	mbstate_t mbs;
+	memset(&mbs, 0, sizeof(mbs));
+
+	const char * word_start = sent->orig_sentence;
+#ifdef DEBUG_WORDGRAPH
+	/* Skip a synthetic sentence mark, if any. See synthetic_split(). */
+	if (SYNTHETIC_SENTENCE_MARK == sent->orig_sentence[0]) word_start++;
+#endif /* DEBUG_WORDGRAPH */
+
+	for(;;)
+	{
+		wchar_t c;
+		int nb = mbrtowc(&c, word_start, MB_CUR_MAX, &mbs);
+		if (0 > nb) BAD_UTF;
+
+		while (is_space(c, dict->lctype))
+		{
+			word_start += nb;
+			nb = mbrtowc(&c, word_start, MB_CUR_MAX, &mbs);
+			if (0 == nb) break;
+			if (0 > nb) BAD_UTF;
+		}
+
+		if ('\0' == *word_start) break;
+
+		/* Loop over non-blank characters until word-end is found. */
+		const char * word_end = word_start;
+		nb = mbrtowc(&c, word_end, MB_CUR_MAX, &mbs);
+		if (0 > nb) BAD_UTF;
+		while (!is_space(c, dict->lctype) && (c != 0) && (0 < nb))
+		{
+			word_end += nb;
+			nb = mbrtowc(&c, word_end, MB_CUR_MAX, &mbs);
+			if (0 > nb) break;
+		}
+		if (0 > nb) BAD_UTF;
+
+		/* FIXME: Morpheme type of initial bad-sentence word may be wrong.
+		 * E.g: He 's here. (Space before ' so 's is classified as MT_WORD). */
+		add_gword(sent, word_start, word_end, MT_WORD);
+		word_start = word_end;
+		if ('\0' == *word_start) break;
+	}
+
+	if (dict->right_wall_defined)
+		add_gword(sent, RIGHT_WALL_WORD, NULL, MT_WALL);
+
+	wordgraph_terminator(sent);
+
+	Gword *word;
+	while ((word = wordgraph_getqueue_word(sent)))
+	{
+		if (TS_DONE == word->tokenizing_step)
+		{
+			remqueue_gword(sent);
+			continue;
+		}
+
+		/* Perform prefix, suffix splitting, if needed */
+#ifdef DEBUG_WORDGRAPH
+		if (SYNTHETIC_SENTENCE_MARK == sent->orig_sentence[0])
+			synthetic_split(sent, word);
+#else
+		if (0)
+			;
+#endif /* DEBUG_WORDGRAPH */
+		else
+			separate_word(sent, word, opts);
+
+		word->tokenizing_step = TS_DONE;
+	}
+
+	/* Return true if at least one sentence word has been issued */
+	for (word = sent->wordgraph; NULL != word->next; word = word->next[0])
+	{
+		if ((word->morpheme_type != MT_INFRASTRUCTURE) &&
+		    (word->morpheme_type != MT_WALL))
+		{
+			return true;
+		}
+	}
+
+	/* Something is wrong */
+	wordgraph_delete(sent);
+	return false;
+
+#ifndef TOLERATE_BAD_UTF
+failure:
+#ifdef _WIN32
+	prt_error("Unable to process UTF8 input string.\n");
+#else
+	prt_error("Unable to process UTF8 input string in current locale %s\n",
+		nl_langinfo(CODESET));
+#endif
+	wordgraph_delete(sent);
+	return false;
+#endif // TOLERATE_BAD_UTF
+}
+
+static Word *word_new(Sentence sent)
+{
+		const size_t len = sent->length;
+
+		sent->word = realloc(sent->word, (len+1)*sizeof(*sent->word));
+		memset(&sent->word[len], 0, sizeof(sent->word[0]));
+		sent->length++;
+
+		return &sent->word[len];
+}
+
+void free_words(Sentence sent)
+{
+	for (WordIdx i = 0; i < sent->length; i++)
+	{
+		altfree(sent->word[i].alternatives);
+		free(sent->word[i].gwords);
+	}
+
+	free(sent->word);
+}
+
+/* Used only by display_word_split() for words that shouldn't get split. */
+bool word0_set(Sentence sent, char *w, Parse_Options opts)
+{
+	word_new(sent);
+	altappend(sent, &sent->word[0].alternatives, w);
+	return setup_dialect(sent->dict, opts);
+}
+
+/* ======================================================================== */
+
+#ifdef FIXIT /* unused */
+/* XXX WS_UNSPLIT */
+static bool same_unsplit_word(Sentence sent, const Gword *w1, const Gword *w2)
+{
+	return ((w1->unsplit_word == w2->unsplit_word) &&
+	        (w1->unsplit_word != sent->wordgraph));
+}
+#endif
+
+#define D_WPP 8
+static void print_wordgraph_pathpos(const Wordgraph_pathpos *wp)
+{
+	size_t i = 0;
+
+	if (NULL == wp)
+	{
+		lgdebug(+D_WPP, "Empty\n");
+		return;
+	}
+	lgdebug(+D_WPP, "\n");
+	for (; NULL != wp->word; wp++)
+	{
+		lgdebug(D_WPP, "%zu: %zu:word '%s', same=%d used=%d level=%zu\n",
+		        i++, wp->word->node_num, wp->word->subword, wp->same_word,
+		        wp->used, wp->word->hier_depth);
+	}
+}
+#undef D_WPP
+
+/**
+ * "Flatten" the wordgraph into a word array.
+ * Return false if an error was encountered.
+ */
+#define D_FW 8
+void flatten_wordgraph(Sentence sent, Parse_Options opts)
+{
+	if (lisp_flatten && sent->lisp_tokenized) {
+		if (!lisp_flatten(sent)) sent->lisp_tokenizer_error = true;
+		return;
+	}
+	Wordgraph_pathpos *wp_new = NULL;
+	Wordgraph_pathpos *wp_old = NULL;
+	Wordgraph_pathpos *wpp_new, *wpp_old;
+	Gword *wg_word;               /* A wordgraph word */
+	Gword **next;                 /* The next words */
+	const Gword *last_unsplit_word = NULL;
+	size_t max_words = 0;
+	bool right_wall_encountered = false;
+
+	assert(0 == sent->length, "Word array already exists.");
+
+	/* Establish an upper bound on the total number of words, to prevent an
+	 * infinite loop in case of a bug. At the same time, calculate the
+	 * hierarchy position of the word. */
+	for (wg_word = sent->wordgraph->chain_next; wg_word;
+	     wg_word = wg_word->chain_next)
+	{
+		wordgraph_hier_position(wg_word);
+		max_words++;
+	}
+
+	/* Populate the pathpos word queue */
+	for (next = sent->wordgraph->next; *next; next++)
+	{
+		wordgraph_pathpos_add(&wp_new, *next,
+		                      false/* used */, false/* same_word */,
+		                      true/* diff_alternative */);
+	}
+
+	/* Scan the wordgraph and flatten it. */
+	do
+	{
+		assert(NULL != wp_new, "pathpos word queue is empty");
+		wp_old = wp_new;
+		wp_new = NULL;
+		print_wordgraph_pathpos(wp_old);
+
+		/* Add a new word to the sentence word array. */
+		assert(0 < max_words, "Too many words (it may be an infinite loop)");
+		max_words--; /* For the assert() above */
+
+		/* A word-array word (for the parsing stage) */
+		Word *wa_word = word_new(sent);
+		size_t curr_widx = sent->length - 1;
+
+		/* Find the sentence word. */
+		const Gword *unsplit_word  = wp_old->word;
+		if (MT_INFRASTRUCTURE != unsplit_word->morpheme_type)
+		{
+			unsplit_word = wg_get_sentence_word(sent, (Gword *)unsplit_word);
+			if (unsplit_word != last_unsplit_word)
+			{
+				/* This is a new sentence word - use it as the unsplit word. */
+				wa_word->unsplit_word = unsplit_word->subword;
+				last_unsplit_word = unsplit_word;
+			}
+		}
+
+		/* Record the Gword alternative. */
+		for (wpp_old = wp_old; NULL != wpp_old->word; wpp_old++)
+		{
+			wg_word = wpp_old->word;
+			if (MT_INFRASTRUCTURE == wg_word->morpheme_type)
+				continue; /* XXX avoid termination word */
+
+			if (wpp_old->same_word)
+			{
+				/* We haven't advanced to the next wordgraph word.
+				 * This means we are in a longer alternative which has
+				 * "extra" words that may not have links, and this is one of
+				 * them.  Mark it as "optional", so we consider this while
+				 * parsing, and then remove it in case it doesn't have links. */
+				wa_word->optional = true;
+			}
+			else
+			{
+				/* Words are not supposed to get issued more than once. */
+				assert(!wpp_old->used, "Word %zu:%s has been used",
+				       wg_word->node_num, wpp_old->word->subword);
+
+				/* This is a new wordgraph word. */
+				assert(!right_wall_encountered, "Extra word");
+
+				wg_word->sent_wordidx = curr_widx;
+				gwordlist_append(&wa_word->gwords, wg_word);
+
+				if ((MT_WALL == wg_word->morpheme_type) &&
+				    (0 == strcmp(wg_word->subword, RIGHT_WALL_WORD)))
+					right_wall_encountered = true;
+				wpp_old->used = true;
+			}
+		}
+
+		/* Scan the old pathpos queue, and check for which words we can advance
+		 * in the wordgraph. Do it in two passes:
+		 * 1. Advance to next words that are next in the alternative of old
+		 * words.
+		 * 2. Advance to next words that are in a different alternative than the
+		 * words that are already in the new pathpos queue.
+		 */
+
+		for (wpp_old = wp_old; NULL != wpp_old->word; wpp_old++)
+		{
+			wg_word = wpp_old->word;
+			if (MT_INFRASTRUCTURE == wg_word->morpheme_type)
+				continue; /* XXX avoid termination word */
+
+			/* Here wg_word->next cannot be NULL. */
+			assert(NULL != wg_word->next[0], "Bad wordgraph: "
+			       "'%s'->next[0]==NULL", wg_word->subword);
+			assert((NULL != wg_word->next[0]->prev) &&
+			       (NULL != wg_word->next[0]->prev[0]), "Bad wordgraph: "
+			       "'%s'->next[0]: No prev", wg_word->subword);
+
+			for (next = wg_word->next; NULL != *next; next++)
+			{
+				if (wg_word->hier_depth <= (*next)->hier_depth &&
+				    (NULL == (*next)->prev[1]))
+				{
+					lgdebug(+D_FW, "Word %zu:%s(%zu) next %zu:%s(%zu) next_ok\n",
+					        wg_word->node_num, wg_word->subword, wg_word->hier_depth,
+					        (*next)->node_num, (*next)->subword, (*next)->hier_depth);
+					wpp_old->next_ok = true;
+					break;
+				}
+			}
+
+			if (wpp_old->next_ok)
+			{
+				lgdebug(+D_FW, "Advancing %zu:%s next_ok\n", wg_word->node_num,
+				        wg_word->subword);
+				for (next = wg_word->next; NULL != *next; next++)
+				{
+					wordgraph_pathpos_add(&wp_new, *next,
+					                      false/* used */, false/* same_word */,
+					                      true/* diff_alternative */);
+				}
+			}
+		}
+
+		for (wpp_old = wp_old; NULL != wpp_old->word; wpp_old++)
+		{
+			wg_word = wpp_old->word;
+
+			if (!wpp_old->next_ok) /* next_ok words have got handled above */
+			{
+				bool same_alternative = false;
+
+				if (MT_INFRASTRUCTURE == wg_word->morpheme_type)
+					continue; /* termination word */
+
+				if (NULL != wp_new)
+				{
+					for (next = wg_word->next; NULL != *next; next++)
+					{
+						for (wpp_new = wp_new; NULL != wpp_new->word; wpp_new++)
+						{
+							if ((wpp_new->word != *next) &&
+							    in_same_alternative(wpp_new->word, *next))
+							{
+								lgdebug(+D_FW, "same_alternative: %zu:%s and %zu:%s\n",
+								        wpp_new->word->node_num, wpp_new->word->subword,
+								        (*next)->node_num, (*next)->subword);
+								same_alternative = true;
+								break;
+							}
+						}
+						if (same_alternative) break; /* shortcut */
+					}
+				}
+
+				/* If there are already words in the pathpos queue from the same
+				 * alternative of the common ancestor of the next word, we cannot
+				 * put it yet in the queue, because we should not put in the same
+				 * slot of the word-array, words from the same alternative since
+				 * else only one of them can be chosen by the linkage. Hence put
+				 * again in the pathpos queue the current word, marking it was
+				 * "same_word". This will cause generation of an empty word in the
+				 * next round. */
+				lgdebug(+D_FW, "Advancing %zu:%s: ", wg_word->node_num,
+				        wg_word->subword);
+
+				if (same_alternative)
+				{
+					lgdebug(D_FW, "No (same alt) used=%d\n", wpp_old->used);
+					wordgraph_pathpos_add(&wp_new, wg_word,
+					                      wpp_old->used, true/* same_word */,
+					                      true/* diff_alternative */);
+				}
+				else
+				{
+					bool added = false;
+
+					for (next = wg_word->next; NULL != *next; next++)
+						added |= wordgraph_pathpos_add(&wp_new, *next,
+						                               false/* used */,
+						                               false/* same_word */,
+						                               true/* diff_alternative */);
+					if (added)
+					{
+						lgdebug(D_FW, "Yes\n");
+					}
+					else
+					{
+						lgdebug(D_FW, "No (existing)\n");
+					}
+				}
+			}
+		}
+
+		wordgraph_pathpos_free(wp_old);
+		assert(wp_new != NULL, "No new wordgraph path");
+	} while ((NULL != wp_new[1].word) ||
+	         (wp_new[0].word->morpheme_type != MT_INFRASTRUCTURE));
+
+	wp_new[0].word->sent_wordidx = sent->length;
+	wordgraph_pathpos_free(wp_new);
+}
+#undef D_FW
+
+/* ======================================================================= */
+/* linkgram: what the Lisp tokenizer (src/tokenize.lisp) calls. */
+
+link_public_api(const char *) lg_tok_orig(Sentence sent);
+const char *lg_tok_orig(Sentence sent) { return sent->orig_sentence; }
+
+link_public_api(Dictionary) lg_tok_dict(Sentence sent);
+Dictionary lg_tok_dict(Sentence sent) { return sent->dict; }
+
+/* The dictionary's flags: 1 left wall, 2 right wall, 4 an affix table,
+ * 8 anysplit, 16 downcasing disabled, 32 generation mode, 64 "dictcap"
+ * test enabled. */
+link_public_api(int) lg_tok_flags(Sentence sent);
+int lg_tok_flags(Sentence sent)
+{
+	Dictionary dict = sent->dict;
+	int f = 0;
+	if (dict->left_wall_defined) f |= 1;
+	if (dict->right_wall_defined) f |= 2;
+	if (dict->affix_table != NULL) f |= 4;
+	if (dict->affix_table != NULL && dict->affix_table->anysplit != NULL) f |= 8;
+	if (dict->disable_downcasing) f |= 16;
+	if (IS_GENERATION(dict)) f |= 32;
+	if (test_enabled("dictcap")) f |= 64;
+	return f;
+}
+
+/* The C library's character classes, in the dictionary's locale. */
+link_public_api(int) lg_tok_is_space(Sentence sent, int wc);
+int lg_tok_is_space(Sentence sent, int wc) { return is_space((wchar_t)wc, sent->dict->lctype); }
+link_public_api(int) lg_tok_is_upper(Sentence sent, int wc);
+int lg_tok_is_upper(Sentence sent, int wc) { return 0 != iswupper_l((wint_t)wc, sent->dict->lctype); }
+link_public_api(int) lg_tok_to_lower(Sentence sent, int wc);
+int lg_tok_to_lower(Sentence sent, int wc) { return (int)towlower_l((wint_t)wc, sent->dict->lctype); }
+
+link_public_api(void) lg_tok_wordgraph_create(Sentence sent);
+void lg_tok_wordgraph_create(Sentence sent) { wordgraph_create(sent); }
+link_public_api(void) lg_tok_wordgraph_terminator(Sentence sent);
+void lg_tok_wordgraph_terminator(Sentence sent) { wordgraph_terminator(sent); }
+link_public_api(void) lg_tok_wordgraph_delete(Sentence sent);
+void lg_tok_wordgraph_delete(Sentence sent) { wordgraph_delete(sent); }
+
+/* add_gword(): a sentence word [START, END) of the original sentence
+ * (bytes), or, when START < 0, the string W (a wall, the terminator). */
+link_public_api(void) lg_tok_add_gword(Sentence sent, int start, int end, const char *w, int mt);
+void lg_tok_add_gword(Sentence sent, int start, int end, const char *w, int mt)
+{
+	if (start >= 0)
+		add_gword(sent, sent->orig_sentence + start, sent->orig_sentence + end, (Morpheme_type)mt);
+	else
+		add_gword(sent, w, NULL, (Morpheme_type)mt);
+}
+
+link_public_api(Gword *) lg_tok_queue_word(Sentence sent);
+Gword *lg_tok_queue_word(Sentence sent) { return wordgraph_getqueue_word(sent); }
+link_public_api(void) lg_tok_remqueue(Sentence sent);
+void lg_tok_remqueue(Sentence sent) { remqueue_gword(sent); }
+
+/* The words of the Wordgraph, from the first. */
+link_public_api(Gword *) lg_tok_first_word(Sentence sent);
+Gword *lg_tok_first_word(Sentence sent) { return sent->wordgraph; }
+
+/* A Gword's fields. */
+link_public_api(const char *) lg_tok_subword(const Gword *w);
+const char *lg_tok_subword(const Gword *w) { return w->subword; }
+link_public_api(unsigned int) lg_tok_status(const Gword *w);
+unsigned int lg_tok_status(const Gword *w) { return w->status; }
+link_public_api(void) lg_tok_add_status(Gword *w, unsigned int s);
+void lg_tok_add_status(Gword *w, unsigned int s) { w->status |= s; }
+link_public_api(int) lg_tok_step(const Gword *w);
+int lg_tok_step(const Gword *w) { return (int)w->tokenizing_step; }
+link_public_api(void) lg_tok_set_step(Gword *w, int step);
+void lg_tok_set_step(Gword *w, int step) { w->tokenizing_step = (Tokenizing_step)step; }
+link_public_api(int) lg_tok_morpheme_type(const Gword *w);
+int lg_tok_morpheme_type(const Gword *w) { return (int)w->morpheme_type; }
+link_public_api(void) lg_tok_set_morpheme_type(Gword *w, int mt);
+void lg_tok_set_morpheme_type(Gword *w, int mt) { w->morpheme_type = (Morpheme_type)mt; }
+link_public_api(Gword *) lg_tok_prev0(const Gword *w);
+Gword *lg_tok_prev0(const Gword *w) { return w->prev[0]; }
+link_public_api(Gword *) lg_tok_next0(const Gword *w);
+Gword *lg_tok_next0(const Gword *w) { return (w->next == NULL) ? NULL : w->next[0]; }
+link_public_api(const char *) lg_tok_regex_name(const Gword *w);
+const char *lg_tok_regex_name(const Gword *w) { return w->regex_name; }
+link_public_api(void) lg_tok_set_regex_name(Gword *w, const char *name);
+void lg_tok_set_regex_name(Gword *w, const char *name) { w->regex_name = name; }
+
+/* The dictionary. */
+link_public_api(int) lg_tok_dict_has_word(Sentence sent, const char *w);
+int lg_tok_dict_has_word(Sentence sent, const char *w) { return dict_has_word(sent->dict, w); }
+link_public_api(int) lg_tok_word_is_known(Sentence sent, const char *w);
+int lg_tok_word_is_known(Sentence sent, const char *w) { return dictionary_word_is_known(sent->dict, w); }
+link_public_api(int) lg_tok_word_contains(Sentence sent, const char *w, const char *macro);
+int lg_tok_word_contains(Sentence sent, const char *w, const char *macro)
+{
+	return word_contains(sent->dict, w, macro);
+}
+link_public_api(int) lg_tok_is_macro(const char *w);
+int lg_tok_is_macro(const char *w) { return is_macro(w); }
+/* The name of the first of the dictionary's patterns that matches W (the
+ * dictionary's own string), or NULL. */
+link_public_api(const char *) lg_tok_match_regex(Sentence sent, const char *w);
+const char *lg_tok_match_regex(Sentence sent, const char *w)
+{
+	return match_regex(sent->dict->regex_root, w);
+}
+
+/* The affix table's classes (AFDICT_*). */
+link_public_api(int) lg_tok_afclass_length(Sentence sent, int cn);
+int lg_tok_afclass_length(Sentence sent, int cn)
+{
+	return AFCLASS(sent->dict->affix_table, cn)->length;
+}
+link_public_api(int) lg_tok_afclass_nregexes(Sentence sent, int cn);
+int lg_tok_afclass_nregexes(Sentence sent, int cn)
+{
+	return AFCLASS(sent->dict->affix_table, cn)->Nregexes;
+}
+link_public_api(const char *) lg_tok_afclass_string(Sentence sent, int cn, int i);
+const char *lg_tok_afclass_string(Sentence sent, int cn, int i)
+{
+	return AFCLASS(sent->dict->affix_table, cn)->string[i];
+}
+/* matchspan_regex() with the class's pattern RNUM: 1 on a match, its
+ * [*START, *END) in bytes of W. */
+link_public_api(int) lg_tok_afclass_match(Sentence sent, int cn, int rnum, const char *w,
+                                          int *start, int *end);
+int lg_tok_afclass_match(Sentence sent, int cn, int rnum, const char *w, int *start, int *end)
+{
+	return NULL != matchspan_regex(AFCLASS(sent->dict->affix_table, cn)->regex[rnum],
+	                               w, start, end);
+}
+
+link_public_api(int) lg_tok_anysplit(Sentence sent, Gword *w);
+int lg_tok_anysplit(Sentence sent, Gword *w) { return anysplit(sent, w); }
+
+/* issue_word_alternative(), with the tokens' strings put in the
+ * sentence's string set first. */
+link_public_api(Gword *) lg_tok_issue(Sentence sent, Gword *unsplit_word, const char *label,
+                                      int prefnum, const char **prefix,
+                                      int stemnum, const char **stem,
+                                      int suffnum, const char **suffix);
+Gword *lg_tok_issue(Sentence sent, Gword *unsplit_word, const char *label,
+                    int prefnum, const char **prefix,
+                    int stemnum, const char **stem,
+                    int suffnum, const char **suffix)
+{
+	/* copies: the caller frees its own strings */
+	const char **lists[3] = { prefix, stem, suffix };
+	const char **copies[3];
+	int nums[3] = { prefnum, stemnum, suffnum };
+	for (int l = 0; l < 3; l++)
+	{
+		copies[l] = alloca((nums[l] + 1) * sizeof(char *));
+		for (int i = 0; i < nums[l]; i++)
+			copies[l][i] = string_set_add(lists[l][i], sent->string_set);
+	}
+	return issue_word_alternative(sent, unsplit_word,
+	                              string_set_add(label, sent->string_set),
+	                              prefnum, copies[0], stemnum, copies[1], suffnum, copies[2]);
+}
+
+link_public_api(void) lg_tok_tokenization_done(Sentence sent, Gword *altp);
+void lg_tok_tokenization_done(Sentence sent, Gword *altp) { tokenization_done(sent, altp); }
+
+/* for_word_alt() with set_word_status (WS_INDICT|WS_REGEX). */
+link_public_api(void) lg_tok_set_alt_status(Sentence sent, Gword *altp);
+void lg_tok_set_alt_status(Sentence sent, Gword *altp)
+{
+	for_word_alt(sent, altp, set_word_status, (unsigned int []){WS_INDICT|WS_REGEX});
+}
+
+/* for_word_alt() with gword_by_ordinal_position. */
+link_public_api(Gword *) lg_tok_alt_word_at(Sentence sent, Gword *altp, unsigned int position);
+Gword *lg_tok_alt_word_at(Sentence sent, Gword *altp, unsigned int position)
+{
+	return for_word_alt(sent, altp, gword_by_ordinal_position, &position);
+}
+
+/* separate_word()'s warning about a contracted word part. */
+link_public_api(void) lg_tok_contraction_warning(Sentence sent, const char *word);
+void lg_tok_contraction_warning(Sentence sent, const char *word)
+{
+	Dictionary dict = sent->dict;
+	prt_error("Warning: Contracted word part %s is in '%s/%s' "
+	          "but not in '%s/%s'\n", word,
+	          dict->lang, dict->affix_table->name,
+	          dict->lang, dict->name);
+}
+
+/* L-1.5 storage bridge. These functions allocate/read/write one C object;
+ * all ordering, alternative wiring and flattening decisions are Lisp's. */
+#define WG_API(ret, name, args) link_public_api(ret) name args; ret name args
+WG_API(void, lg_wg_enable, (Sentence s)) { s->lisp_tokenized = true; }
+WG_API(void, lg_wg_failed, (Sentence s)) { s->lisp_tokenizer_error = true; }
+WG_API(long, lg_wg_int, (Sentence s, Gword *w, int k)) {
+ switch(k) {
+ case 0:return w->status; case 1:return w->tokenizing_step;
+ case 2:return w->morpheme_type; case 3:return w->split_counter;
+ case 4:return w->issued_unsplit; case 5:return w->hier_depth;
+ case 6:return w->sent_wordidx;
+ case 7:return w->start ? w->start-s->orig_sentence : -1;
+ case 8:return w->end ? w->end-s->orig_sentence : -1;
+ default:abort(); }
+}
+WG_API(void, lg_wg_set_int, (Sentence s, Gword *w, int k, long v)) {
+ switch(k) {
+ case 0:w->status=v;break; case 1:w->tokenizing_step=v;break;
+ case 2:w->morpheme_type=v;break; case 3:w->split_counter=v;break;
+ case 4:w->issued_unsplit=v;break; case 5:w->hier_depth=v;break;
+ case 6:w->sent_wordidx=v;break;
+ case 7:w->start=v<0?NULL:s->orig_sentence+v;break;
+ case 8:w->end=v<0?NULL:s->orig_sentence+v;break;
+ default:abort(); }
+}
+WG_API(Gword *, lg_wg_pointer, (Gword *w, int k)) {
+ switch(k) {case 0:return w->unsplit_word;case 1:return w->alternative_id;
+ case 2:return w->chain_next;default:abort();}
+}
+WG_API(void, lg_wg_set_pointer, (Gword *w, int k, Gword *v)) {
+ switch(k) {case 0:w->unsplit_word=v;break;case 1:w->alternative_id=v;break;
+ default:abort();}
+}
+WG_API(Gword *, lg_wg_neighbor, (Gword *w, int side, unsigned int i)) {
+ Gword **a=side?w->prev:w->next;return a?a[i]:NULL;
+}
+WG_API(void, lg_wg_append, (Gword *w, int side, Gword *v)) {
+ gwordlist_append(side?&w->prev:&w->next,v);
+}
+WG_API(void, lg_wg_replace, (Gword *w, int side, unsigned int i, Gword *v)) {
+ (side?w->prev:w->next)[i]=v;
+}
+WG_API(Gword *, lg_wg_new, (Sentence s,const char *text)) {return gword_new(s,text);}
+WG_API(void, lg_wg_queue, (Sentence s,Gword *w)) {gwordqueue_add(s,w);}
+WG_API(void, lg_wg_pop, (Sentence s)) {
+ word_queue_t *q=s->word_queue;s->word_queue=q->next;free(q);
+}
+WG_API(const char *, lg_wg_label, (Gword *w)) {return w->label;}
+WG_API(void, lg_wg_set_label, (Sentence s,Gword *w,const char *text)) {
+ w->label=string_set_add(text,s->string_set);
+}
+WG_API(int, lg_wg_infix, (Sentence s)) {return (unsigned char)INFIX_MARK(s->dict->affix_table);}
+WG_API(int, lg_wg_pre_suf, (Sentence s)) {return s->dict->affix_table && s->dict->affix_table->pre_suf_class_exists;}
+WG_API(int, lg_wg_alpha, (Sentence s,int cp)) {return 0!=iswalpha_l((wint_t)cp,s->dict->lctype);}
+WG_API(void, lg_wg_hierarchy, (Gword *w,Gword **pairs,unsigned int n)) {
+ free((void *)w->hier_position);Gword **a=malloc((n+1)*sizeof(*a));
+ if(n)memcpy(a,pairs,n*sizeof(*a));a[n]=NULL;
+ w->hier_position=(const Gword **)a;w->hier_depth=n/2;
+}
+WG_API(unsigned int, lg_wg_length, (Sentence s)) {return s->length;}
+WG_API(unsigned int, lg_wg_word_new, (Sentence s)) {word_new(s);return s->length-1;}
+WG_API(void, lg_wg_word_unsplit, (Sentence s,unsigned int i,Gword *w)) {s->word[i].unsplit_word=w->subword;}
+WG_API(void, lg_wg_word_optional, (Sentence s,unsigned int i)) {s->word[i].optional=true;}
+WG_API(void, lg_wg_word_append, (Sentence s,unsigned int i,Gword *w)) {gwordlist_append(&s->word[i].gwords,w);}
+#undef WG_API
+link_public_api(Gword *) lg_wg_last(Sentence s);
+Gword *lg_wg_last(Sentence s) {return s->last_word;}
+link_public_api(void) lg_wg_root(Sentence s,Gword *w);
+void lg_wg_root(Sentence s,Gword *w) {s->wordgraph=w;}
+link_public_api(int) lg_wg_has_error(Sentence s);
+int lg_wg_has_error(Sentence s) {return s->lisp_tokenizer_error;}

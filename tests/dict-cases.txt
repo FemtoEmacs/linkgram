@@ -1,0 +1,112 @@
+% dict-cases.txt -- dictionary entries for tests/dict-test.lisp: each case
+% is added at the end of data/en/4.0.dict, in a copy of data/en, and the
+% dictionary is opened twice, read by C and by Lisp (src/dict.lisp): both
+% must succeed or fail alike, with the same messages, and build the same
+% dictionary.  A case starts with "=== NAME"; "--- FILE" starts a file of
+% that name to put in the copy's en/ folder (an #include, a word file).
+% The features the real dictionary does not use (^, $, #include) and the
+% errors the reader reports are here.  A case named c-bug-... is one that
+% C's own reader gets wrong: its message about a word longer than 250
+% bytes copies the word without its end (strcpy of a token it never ended
+% with a NUL), which a C library that checks buffers (glibc with
+% _FORTIFY_SOURCE) stops with "buffer overflow detected"; only the Lisp
+% reader is checked there: it must fail, with the same message C writes
+% when it does not crash.  Likewise a quoted word that never ends: C's
+% message shows the word read so far followed by whatever an earlier,
+% longer token left in the same buffer; Lisp's shows the word read so far.
+
+=== sym-and
+lgtestsym1: A+ ^ B- ^ C+;
+lgtestsym2: (A+ & B+) sym {C-} & D+;
+=== any-direction
+lgtestdir: XYZ$ or @AB$ or ABc*d$;
+=== dialect-tags
+lgtestdialect: [A+]headline or [B+]colloquial or [C-]lgnewdialect or [[D+]]headline;
+=== costs
+lgtestcost: [A+].5 or [B+]2 or [[C+]] or [D+]-0.25 or [E+]+ or [F+]1.5.5 or [G+]0;
+=== quotes
+"lg;quoted" "lg two words" lg"mid"dle "lg%percent": A+;
+=== comments
+lgtestcomment: A+ % a comment ; with a semicolon
+  & B- % another
+  ;
+=== include
+#include en/lgtest-extra.dict
+lgtestinclude: lgincluded or B+;
+--- lgtest-extra.dict
+% an included file
+lgincluded: A+ & {C-};
+lgincluded2.n: lgincluded;
+=== include-semicolon
+#include en/lgtest-extra.dict;
+lgtestinclude: lgincluded2.n or B+;
+--- lgtest-extra.dict
+lgincluded: A+;
+lgincluded2.n: lgincluded;
+=== defines
+#define lgdefine "a value";
+#define dictionary-locale en_US.UTF-8;
+lgtestdefine: A+;
+=== word-file
+/en/lgtest-words: A+ or B-;
+lgtestwf: lgw2.n;
+--- lgtest-words
+lgw1 lgw2.n
+lgw3   lgw4.v
+=== reserved-subscript
+lgbad._x: A+;
+lgok: A+;
+=== empty-expressions
+lgtestempty: () or [] or {A+} or [()]0.5;
+=== and-or-words
+lgtestwords: A+ and (B+ or C-) and {D+};
+=== subscripts-and-macros
+<lgtest-macro>: A+ & {B-};
+lgtestmacro.v lgtestmacro.n: <lgtest-macro> or [<lgtest-macro> & C+];
+lgtestuse: lgtestmacro.v;
+=== error-missing-semicolon
+lgerr: A+
+=== error-undefined-macro
+lgerr: <no-such-macro>;
+=== error-connector-lower-case
+lgerr: a+;
+=== error-connector-subscript
+lgerr: AB-c+;
+=== error-connector-underscore
+lgerr: _AB+;
+=== error-no-direction
+lgerr: A+ & BC;
+=== error-and-or
+lgerr: A+ & B+ or C+;
+=== error-dialect-name
+lgerr: [A+]bad*name;
+=== c-bug-error-unterminated-quote
+"lgerr: A+;
+=== error-missing-parenthesis
+lgerr: (A+ & B+;
+=== error-missing-brace
+lgerr: {A+ & B+;
+=== error-missing-bracket
+lgerr: [A+ & B+;
+=== error-special-word
+lgerr ( : A+;
+=== error-duplicate-reference
+lgdup: A+;
+lgdup: B+;
+lgerr: lgdup;
+=== error-no-word
+: A+;
+=== error-connector-expected
+lgerr: & A+;
+=== error-include-missing
+#include en/no-such-file.dict
+=== error-word-file-missing
+/en/no-such-words: A+;
+=== c-bug-error-token-too-long
+lgerrxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: A+;
+=== error-define-without-semicolon
+#define lgdefine value
+lgok: A+;
+=== error-entry-without-semicolon
+lgerr1: A+
+lgerr2: B+;
