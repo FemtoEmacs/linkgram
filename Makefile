@@ -206,3 +206,7 @@ install-chezemax: dist
 	@if [ -f "$(CHEZEMAX)/linkgram-folder" ]; then \
 	  echo "Note: $(CHEZEMAX)/linkgram-folder names $$(cat "$(CHEZEMAX)/linkgram-folder"); Chezweb tries that first." ; \
 	fi
+# A release contains the executable, its library, dictionary and licence.
+.PHONY: dist
+dist: all
+	sh tools/package.sh
