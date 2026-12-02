@@ -1,5 +1,17 @@
 # Install LinkGram for Chezweb
 
+Ideally, install both parsers. Although you do not need both, RASP is more
+robust out of the box. On the other hand, Codex and Claude can generate new
+LinkGram rules more easily. N.B.
+
+These two parsers work in Chezweb’s native terminal and graphical window
+(for the browser, use Grammarly). They are initially off; enabling one
+switches the other off. LinkGram can run without RASP—it uses RASP’s
+sentence splitter when available; otherwise, it uses Chezweb’s simpler
+splitting rule.
+
+RASP downloads: https://github.com/FemtoEmacs/sbcl-rasp/releases/latest.
+
 1. Download the package for your operating system from
    https://github.com/FemtoEmacs/linkgram/releases/latest.
 2. Unpack it into your home folder. This creates `~/linkgram`.
@@ -12,7 +24,7 @@ Linux AMD64 packages are built on Ubuntu 22.04; ARM64 packages on Ubuntu 24.04.
 
 `C-x m` selects a sentence. `C-x g` checks the sentence at the cursor.
 `C-x r` checks the selected text. `C-x l` records selected sentences you know
-are correct, for later grammar improvements. It does not change the grammar.
+are correct. This saves examples for Claude or Codex to improve the grammar.
 The examples go in `~/.chezemax/lnkgram-correct.scm`.
 In the results, `q` returns to your text and TAB opens a folded heading.
 Type `M-x toggle-linkgrammar` again to turn checking off.
