@@ -242,6 +242,14 @@ future translation step advances the right-hand number to L-2.7.
 `build/linkgram-rasp --version` prints the version; Chezweb shows it when
 `M-x toggle-linkgrammar` turns the checker on.
 
+Releases follow `VERSION`. A push to `main` whose `VERSION` has no release
+yet, once the tests pass, makes the tag `v` + `VERSION` (`vL-2.6`) and the
+release "linkgram L-2.6": `linkgram-linux-x86_64.tar.gz`,
+`linkgram-windows-x86_64.zip` (each `make dist`'s folder, run unpacked
+during the build), the source and `SHA256SUMS`, with the text of
+`.github/release-notes.md`. To release, change `VERSION` (and this
+section) and push; tags are not made by hand.
+
 ## Tests (`make check`)
 
 - `tests/exprune-test.lisp`: exact pruned trees and connector bounds

@@ -116,8 +116,8 @@ SRCS = c/link-grammar/config.c \
 OBJS = $(patsubst c/%.c,build/obj/%.o,$(SRCS))
 
 # What Chezweb needs to run build/linkgram-rasp, wherever it is unpacked:
-# the program, the library (on Windows, with the DLLs they load) and the
-# dictionary. A release is this folder, tarred or zipped.
+# the program, the library (on Windows, with the DLLs they load), the
+# dictionary and COPYING. A release is this folder, tarred or zipped.
 DIST = build/dist/linkgram
 
 # Chezweb's ~/.chezemax: on Windows its launcher sets HOME from
@@ -183,6 +183,7 @@ dist: all
 	rm -rf $(DIST)
 	mkdir -p $(DIST)/build $(DIST)/data
 	cp $(LIB) $(DIST)/build/
+	cp COPYING $(DIST)/
 	cp -R data/en $(DIST)/data/
 	rm -rf $(DIST)/data/en/bkp
 ifneq ($(filter MINGW% MSYS%,$(UNAME)),)
