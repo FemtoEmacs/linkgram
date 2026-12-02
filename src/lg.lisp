@@ -31,17 +31,26 @@
 
 (declaim (optimize (safety 1) (debug 1) (speed 1)))
 
-(defparameter *root*
-  (truename (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*)))
-  "The linkgram folder.")
+(defun root-of (truename)
+  "The linkgram folder that TRUENAME (a file one level inside it, such as
+src/lg.lisp or build/linkgram-rasp) sits in."
+  (truename (merge-pathnames "../" (make-pathname :name nil :type nil :defaults truename))))
 
-(defparameter *library*
-  (merge-pathnames (cond ((member :win32 *features*) "build/liblinkgram.dll") ((member :darwin *features*) "build/liblinkgram.dylib") (t "build/liblinkgram.so")) *root*)
-  "The C library that make builds.")
+(defun library-pathname (root)
+  "The C library that make builds, under ROOT."
+  (merge-pathnames (cond ((member :win32 *features*) "build/liblinkgram.dll") ((member :darwin *features*) "build/liblinkgram.dylib") (t "build/liblinkgram.so")) root))
+
+(defparameter *root* (root-of *load-truename*) "The linkgram folder.")
+
+(defparameter *library* (library-pathname *root*) "The C library that make builds.")
 
 (unless (probe-file *library*)
   (error "linkgram: ~A is missing: run make in ~A" (namestring *library*) (namestring *root*)))
-(sb-alien:load-shared-object (namestring *library*))
+;; :dont-save t: build/linkgram-rasp (saved with *root* and *library* tied to
+;; where make built it) recomputes both and reopens the library itself, at
+;; the top of rasp-main, from wherever it is actually running -- not from
+;; this build-time path, frozen into every other saved image otherwise.
+(sb-alien:load-shared-object (namestring *library*) :dont-save t)
 
 ;;; The C functions (link-includes.h).  Dictionaries, options, sentences and
 ;;; linkages are opaque pointers; strings are UTF-8.

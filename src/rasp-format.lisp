@@ -204,6 +204,12 @@ version line alone (Chezweb shows it when it turns Link Grammar on)."
       (write-line (version-line) out)
       (finish-output out)
       (sb-ext:exit :code 0))
+    ;; *root*/*library* were fixed to where make built this when the image
+    ;; was saved (lg.lisp); find this executable's own folder instead, so
+    ;; Chezweb can run it from wherever it was unpacked.
+    (setf *root* (root-of (truename sb-ext:*runtime-pathname*)))
+    (setf *library* (library-pathname *root*))
+    (sb-alien:load-shared-object (namestring *library*) :dont-save t)
     (handler-case
         (progn
           ;; more of a long sentence's linkages examined (lg.lisp)

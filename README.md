@@ -9,6 +9,13 @@ License, version 2.1 (`COPYING`). Users need only SBCL, a C compiler and make:
     make          compile what is needed (the C library, CL-PPCRE)
     make check    run the tests
 
+## Install for Chezweb
+
+Download a ready-to-run package from [Releases](https://github.com/FemtoEmacs/linkgram/releases/latest).
+Unpack it into your home folder to create `~/linkgram`, then use
+`M-x toggle-linkgrammar` in Chezweb. Keep the whole folder.
+See [installation and use](INSTALL.md) for Windows, Linux and the checking keys.
+
 ## Done
 
 - **Stage 1: the C library, built by make alone.** `c/` holds the C files of

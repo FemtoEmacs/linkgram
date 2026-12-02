@@ -162,3 +162,8 @@ check: all check-rules
 
 clean:
 	rm -rf build
+
+# A release contains the executable, its library, dictionary and licence.
+.PHONY: dist
+dist: all
+	sh tools/package.sh

@@ -1,4 +1,4 @@
-name: Build and test
+name: Build, test and release
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
@@ -7,16 +7,40 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-22.04
+            platform: linux-amd64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-15-intel
+            platform: macos-intel
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - name: Install SBCL
         run: |
           if [ "${{ runner.os }}" = macOS ]; then brew install sbcl; else sudo apt-get update && sudo apt-get install -y sbcl; fi
       - run: make check
+      - name: Package and test after moving
+        run: |
+          make dist
+          mkdir -p "$RUNNER_TEMP/Parser test"
+          cp -R build/dist/linkgram "$RUNNER_TEMP/Parser test/"
+          cd "$RUNNER_TEMP"
+          printf 'The cats ran.\n' | './Parser test/linkgram/build/linkgram-rasp' > result
+          grep -q 'ncsubj' result
+      - name: Archive
+        if: runner.os == 'Linux'
+        run: tar -czf linkgram-${{ matrix.platform }}.tar.gz -C build/dist linkgram
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: linkgram-${{ matrix.platform }}
+          path: linkgram-${{ matrix.platform }}.tar.gz
   windows:
     runs-on: windows-latest
+    timeout-minutes: 40
     defaults:
       run:
         shell: msys2 {0}
@@ -26,14 +50,34 @@ jobs:
         with:
           msystem: UCRT64
           update: true
-          install: >-
-            make
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-sbcl
-            mingw-w64-ucrt-x86_64-libtre
-      - name: Build and test native Windows SBCL
+          install: make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-sbcl mingw-w64-ucrt-x86_64-libtre
+      - run: make CC=gcc check
+      - run: make CC=gcc dist
+      - name: Test the Windows package without MSYS2 on PATH
+        shell: pwsh
         run: |
-          sbcl --version
-          make CC=gcc
-          printf 'The cats ran.\n' | build/linkgram-rasp
-          make CC=gcc -k check
+          Compress-Archive -Path build/dist/linkgram -DestinationPath linkgram-windows-amd64.zip
+          Expand-Archive linkgram-windows-amd64.zip -DestinationPath "$env:RUNNER_TEMP\Parser test"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $out = 'The cats ran.' | & "$env:RUNNER_TEMP\Parser test\linkgram\build\linkgram-rasp.exe"
+          if ($LASTEXITCODE -ne 0 -or -not ($out -match 'ncsubj')) { throw 'Unpacked parser failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linkgram-windows-amd64
+          path: linkgram-windows-amd64.zip
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [unix, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linkgram-*
+          path: dist
+          merge-multiple: true
+      - run: sh git/release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
