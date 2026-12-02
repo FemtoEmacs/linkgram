@@ -4,7 +4,9 @@ A translation, in progress, of Link Grammar 5.13.2
 (https://github.com/opencog/link-grammar; Daniel Sleator, Davy Temperley,
 John Lafferty, Linas Vepstas and others) from C to SBCL, as sbcl-rasp did
 for RASP. Like Link Grammar, it is under the GNU Lesser General Public
-License, version 2.1 (`COPYING`). Users need only SBCL, a C compiler and make:
+License, version 2.1 (`COPYING`). To use it with Chezweb, download a package
+from [Releases](https://github.com/FemtoEmacs/linkgram/releases/latest).
+To build from source, install SBCL, a C compiler and make:
 
     make          compile what is needed (the C library, CL-PPCRE)
     make check    run the tests
