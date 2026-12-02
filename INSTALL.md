@@ -29,7 +29,7 @@ The examples go in `~/.chezemax/lnkgram-correct.scm`.
 In the results, `q` returns to your text and TAB opens a folded heading.
 Type `M-x toggle-linkgrammar` again to turn checking off.
 
-The next Chezweb help update adds `M-x linkgram-help` to reopen these
+Chezweb 1.28 adds `M-x linkgram-help` to reopen these
 instructions; leave that page with `q`, `C-c q` or `C-g`.
 
 If you already configured `~/.chezemax/linkgram-folder`, Chezweb tries that
