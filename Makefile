@@ -115,9 +115,20 @@ SRCS = c/link-grammar/config.c \
 
 OBJS = $(patsubst c/%.c,build/obj/%.o,$(SRCS))
 
-CHEZEMAX_DIR ?= $(HOME)/.chezemax/linkgram-folder
+# What Chezweb needs to run build/linkgram-rasp, wherever it is unpacked:
+# the program, the library (on Windows, with the DLLs they load) and the
+# dictionary. A release is this folder, tarred or zipped.
+DIST = build/dist/linkgram
 
-.PHONY: all check check-rules clean install-chezemax
+# Chezweb's ~/.chezemax: on Windows its launcher sets HOME from
+# USERPROFILE, not MSYS2's own home.
+ifneq ($(filter MINGW% MSYS%,$(UNAME)),)
+  CHEZEMAX ?= $(shell cygpath -u "$$USERPROFILE")/.chezemax
+else
+  CHEZEMAX ?= $(HOME)/.chezemax
+endif
+
+.PHONY: all check check-rules clean dist install-chezemax
 
 # No built-in rules: pp_lexer.c is already generated, and make must not try
 # to run lex on pp_lexer.l when the .l looks newer (after a copy or a clone).
@@ -140,8 +151,8 @@ build/cl-ppcre.stamp: src/load-ppcre.lisp $(wildcard vendor/cl-ppcre/*.lisp)
 	@touch $@
 
 # An SBCL program with the library and the parser loaded: Chezweb runs it
-# without needing sbcl on its PATH.  It finds the library and data/ where
-# make built them: move the folder, run make again.
+# without needing sbcl on its PATH.  It finds the library and data/ beside
+# itself (../build, ../data), wherever the folder is moved or unpacked.
 build/linkgram-rasp: Makefile VERSION $(LIB) build/cl-ppcre.stamp src/load-ppcre.lisp src/regex-file.lisp src/lg.lisp src/dict.lisp src/disjuncts.lisp src/tokenize.lisp src/wordgraph.lisp src/lookup-exprs.lisp src/exprune.lisp src/rasp-format.lisp
 	rm -f $@
 	$(SBCL) --non-interactive --load src/lg.lisp --load src/rasp-format.lisp \
@@ -165,28 +176,32 @@ check: all check-rules
 clean:
 	rm -rf build
 
-# Makes Chezweb find this build: a symlink, so a later `make` here keeps
-# Chezweb's folder current without reinstalling. On MINGW/MSYS there is no
-# home directory Chezweb can count on, so this asks for the folder instead
-# of guessing one.
-install-chezemax: all
+# The Windows program keeps its .exe: CreateProcess adds .exe to a name
+# without one, so Chezweb's build/linkgram-rasp finds build/linkgram-rasp.exe.
+# The DLLs it and the library load from MSYS2 go beside them.
+dist: all
+	rm -rf $(DIST)
+	mkdir -p $(DIST)/build $(DIST)/data
+	cp $(LIB) $(DIST)/build/
+	cp -R data/en $(DIST)/data/
+	rm -rf $(DIST)/data/en/bkp
 ifneq ($(filter MINGW% MSYS%,$(UNAME)),)
-	@printf 'Install into which chezemax folder? '; \
-	read dir; \
-	if [ -z "$$dir" ]; then echo "No folder given; not installing."; exit 1; fi; \
-	if [ -e "$$dir" ] && [ ! -L "$$dir" ]; then \
-	  echo "install-chezemax: $$dir already exists and is not a symlink; move it aside first." >&2; exit 1; \
-	fi; \
-	mkdir -p "$$(dirname "$$dir")"; \
-	rm -f "$$dir"; \
-	ln -s "$(CURDIR)" "$$dir"; \
-	echo "Linked $$dir -> $(CURDIR)"
+	if [ -f build/linkgram-rasp.exe ]; then cp build/linkgram-rasp.exe $(DIST)/build/; \
+	else cp build/linkgram-rasp $(DIST)/build/linkgram-rasp.exe; fi
+	ldd $(DIST)/build/linkgram-rasp.exe $(DIST)/build/*.dll | awk '$$3 ~ /^\/ucrt64\// {print $$3}' | sort -u | xargs -r cp -t $(DIST)/build/
 else
-	@if [ -e "$(CHEZEMAX_DIR)" ] && [ ! -L "$(CHEZEMAX_DIR)" ]; then \
-	  echo "install-chezemax: $(CHEZEMAX_DIR) already exists and is not a symlink; move it aside first." >&2; exit 1; \
-	fi
-	@mkdir -p "$(dir $(CHEZEMAX_DIR))"
-	@rm -f "$(CHEZEMAX_DIR)"
-	@ln -s "$(CURDIR)" "$(CHEZEMAX_DIR)"
-	@echo "Linked $(CHEZEMAX_DIR) -> $(CURDIR)"
+	cp build/linkgram-rasp $(DIST)/build/
 endif
+
+# Chezweb looks in ~/.chezemax/linkgram: the same folder a release unpacks.
+install-chezemax: dist
+	@if [ -d "$(CHEZEMAX)/linkgram/.git" ]; then \
+	  echo "install-chezemax: $(CHEZEMAX)/linkgram is a git checkout, not an install; move it aside first." >&2; exit 1; \
+	fi
+	rm -rf "$(CHEZEMAX)/linkgram"
+	mkdir -p "$(CHEZEMAX)"
+	cp -R $(DIST) "$(CHEZEMAX)/"
+	@echo "Installed $(CHEZEMAX)/linkgram"
+	@if [ -f "$(CHEZEMAX)/linkgram-folder" ]; then \
+	  echo "Note: $(CHEZEMAX)/linkgram-folder names $$(cat "$(CHEZEMAX)/linkgram-folder"); Chezweb tries that first." ; \
+	fi

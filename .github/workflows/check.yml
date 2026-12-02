@@ -15,6 +15,23 @@ jobs:
         run: |
           if [ "${{ runner.os }}" = macOS ]; then brew install sbcl; else sudo apt-get update && sudo apt-get install -y sbcl; fi
       - run: make check
+      # The release: make dist's folder, tested where it is unpacked, away
+      # from the build it came from.
+      - name: Package for Linux
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          make dist
+          tar -czf linkgram-linux-x86_64.tar.gz -C build/dist linkgram
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -xzf linkgram-linux-x86_64.tar.gz -C "$RUNNER_TEMP/unpacked"
+          out=$(printf 'The cats ran.\n' | "$RUNNER_TEMP/unpacked/linkgram/build/linkgram-rasp")
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q '^(|ncsubj| |ran:2_v-d| |cats:1_n| _)$'
+      - if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linkgram-linux
+          path: linkgram-linux-x86_64.tar.gz
   windows:
     runs-on: windows-latest
     defaults:
@@ -37,8 +54,34 @@ jobs:
           make CC=gcc
           printf 'The cats ran.\n' | build/linkgram-rasp
           make CC=gcc -k check
-  docker:
+      - name: Package for Windows
+        run: make CC=gcc dist
+      # Outside MSYS2 (no /ucrt64/bin on PATH), as Chezweb runs it: the
+      # DLLs must be in the zip.
+      - name: Zip and test unpacked
+        shell: pwsh
+        run: |
+          Compress-Archive -Path build/dist/linkgram -DestinationPath linkgram-windows-x86_64.zip
+          Expand-Archive linkgram-windows-x86_64.zip -DestinationPath "$env:RUNNER_TEMP\unpacked"
+          $out = 'The cats ran.' | & "$env:RUNNER_TEMP\unpacked\linkgram\build\linkgram-rasp.exe"
+          $out
+          if (-not ($out -match 'ncsubj')) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linkgram-windows
+          path: linkgram-windows-x86_64.zip
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [unix, windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - run: docker build -t linkgram .
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linkgram-*
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -8,7 +8,8 @@ License, version 2.1 (`COPYING`). Users need only SBCL, a C compiler and make:
 
     make                     compile what is needed (the C library, CL-PPCRE)
     make check               run the tests
-    make install-chezemax    link this folder for Chezweb (see "Stage 5: Chezweb")
+    make dist                build/dist/linkgram: what Chezweb needs, nothing else
+    make install-chezemax    copy it to ~/.chezemax/linkgram (see "Stage 5: Chezweb")
 
 ## Done
 
@@ -154,15 +155,17 @@ License, version 2.1 (`COPYING`). Users need only SBCL, a C compiler and make:
   (`S` ncsubj, `O` dobj, `D` det, `A` ncmod ...). A rejected sentence gets
   the tree of its best partial linkage, as RASP gives the parts it found.
 - **Stage 5: Chezweb.** In Chezweb (chezmoi), `M-x toggle-linkgrammar`
-  finds this folder (`~/.chezemax/linkgram-folder`, `~/linkgram` or
-  `~/csand/c2s-cover/linkgram`) and runs `build/linkgram-rasp` for
-  `C-x g` and `C-x r`; `M-x toggle-rasp` goes back to RASP. `make
-  install-chezemax` makes `~/.chezemax/linkgram-folder` a symlink to this
-  folder, so Chezweb finds `build/linkgram-rasp` where it expects it and a
-  later `make` here needs no reinstalling; copying just `build/` there,
-  without the folder around it, is why Chezweb has reported linkgram as
-  missing when it was not. On MINGW/MSYS, where there is no home directory
-  Chezweb can count on, it asks for the folder instead of guessing one.
+  runs `build/linkgram-rasp` for `C-x g` and `C-x r`; `M-x toggle-rasp`
+  goes back to RASP. It looks for it in the folder named in
+  `~/.chezemax/linkgram-folder` (a file of one line), then in
+  `~/.chezemax/linkgram`, `~/linkgram` and `~/csand/c2s-cover/linkgram`.
+  `build/linkgram-rasp` finds its library and `data/` beside itself, so it
+  needs only `make dist`'s folder, not the whole project: `linkgram/build/`
+  (the program and the library; on Windows, `linkgram-rasp.exe` and the
+  MSYS2 DLLs they load) and `linkgram/data/en/`. A release is that folder,
+  `.tar.gz` for Linux and `.zip` for Windows, unpacked into `~/.chezemax`
+  (on Windows, `C:\Users\NAME\.chezemax`); `make install-chezemax` copies
+  it there from a build.
 - **Regular expressions, in Lisp.** Link Grammar guesses the class of a word its
   dictionary lacks with the patterns of `data/en/4.0.regex`, which C matches
   with PCRE2. Here CL-PPCRE 2.1.2 (Edmund Weitz, BSD licence) does, vendored
@@ -273,25 +276,6 @@ future translation step advances the right-hand number to L-2.7.
   BLiMP, DepBank, Link Grammar's test corpora and two papers), compared
   with PCRE2's answers recorded in `tests/regex-expected.txt`. On
   30 November 2026: no disagreement in 1,901,880 matches.
-
-## Running on Windows via Docker
-
-Windows already has a native path, MSYS2 (`make CC=gcc`; see the CI
-workflow), which stays the supported way to build and test linkgram there.
-For anyone who would rather not set up MSYS2, a `Dockerfile` at the root
-builds a Linux container with SBCL, gcc and make already in it, and runs
-`make check` while building the image, so the image only forms once every
-test passes:
-
-    docker build -t linkgram .
-    docker run -it --rm linkgram
-
-The second command opens a shell in `/linkgram` with `make`, `make check`,
-`sbcl` and `build/linkgram-rasp` already built and tested. The data and the
-compiled library stay inside the container; to edit the files from the
-host instead and rebuild against them, add `-v ${PWD}:/linkgram` to
-`docker run` (then run `make`/`make check` again inside the container, since
-that overrides what the image already tested).
 
 ## Plan
 
