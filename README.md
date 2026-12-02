@@ -4,12 +4,21 @@ A translation, in progress, of Link Grammar 5.13.2
 (https://github.com/opencog/link-grammar; Daniel Sleator, Davy Temperley,
 John Lafferty, Linas Vepstas and others) from C to SBCL, as sbcl-rasp did
 for RASP. Like Link Grammar, it is under the GNU Lesser General Public
-License, version 2.1 (`COPYING`). Users need only SBCL, a C compiler and make:
+License, version 2.1 (`COPYING`). To use it with Chezweb, download a package
+from [Releases](https://github.com/FemtoEmacs/linkgram/releases/latest).
+To build from source, install SBCL, a C compiler and make:
 
     make                     compile what is needed (the C library, CL-PPCRE)
     make check               run the tests
-    make dist                build/dist/linkgram: what Chezweb needs, nothing else
-    make install-chezemax    copy it to ~/.chezemax/linkgram (see "Stage 5: Chezweb")
+    make dist                build/dist/linkgram, the folder a release holds
+    make install-chezemax    copy it to ~/linkgram, as a release unpacks
+
+## Install for Chezweb
+
+Download a ready-to-run package from [Releases](https://github.com/FemtoEmacs/linkgram/releases/latest).
+Unpack it into your home folder to create `~/linkgram`, then use
+`M-x toggle-linkgrammar` in Chezweb. Keep the whole folder.
+See [installation and use](INSTALL.md) for Windows, Linux and the checking keys.
 
 ## Done
 
@@ -155,17 +164,9 @@ License, version 2.1 (`COPYING`). Users need only SBCL, a C compiler and make:
   (`S` ncsubj, `O` dobj, `D` det, `A` ncmod ...). A rejected sentence gets
   the tree of its best partial linkage, as RASP gives the parts it found.
 - **Stage 5: Chezweb.** In Chezweb (chezmoi), `M-x toggle-linkgrammar`
-  runs `build/linkgram-rasp` for `C-x g` and `C-x r`; `M-x toggle-rasp`
-  goes back to RASP. It looks for it in the folder named in
-  `~/.chezemax/linkgram-folder` (a file of one line), then in
-  `~/.chezemax/linkgram`, `~/linkgram` and `~/csand/c2s-cover/linkgram`.
-  `build/linkgram-rasp` finds its library and `data/` beside itself, so it
-  needs only `make dist`'s folder, not the whole project: `linkgram/build/`
-  (the program and the library; on Windows, `linkgram-rasp.exe` and the
-  MSYS2 DLLs they load) and `linkgram/data/en/`. A release is that folder,
-  `.tar.gz` for Linux and `.zip` for Windows, unpacked into `~/.chezemax`
-  (on Windows, `C:\Users\NAME\.chezemax`); `make install-chezemax` copies
-  it there from a build.
+  finds this folder (`~/.chezemax/linkgram-folder`, `~/linkgram` or
+  `~/csand/c2s-cover/linkgram`) and runs `build/linkgram-rasp` for
+  `C-x g` and `C-x r`; `M-x toggle-rasp` goes back to RASP.
 - **Regular expressions, in Lisp.** Link Grammar guesses the class of a word its
   dictionary lacks with the patterns of `data/en/4.0.regex`, which C matches
   with PCRE2. Here CL-PPCRE 2.1.2 (Edmund Weitz, BSD licence) does, vendored
@@ -241,14 +242,6 @@ pruning. The left-hand number advances for other parser improvements.
 future translation step advances the right-hand number to L-2.7.
 `build/linkgram-rasp --version` prints the version; Chezweb shows it when
 `M-x toggle-linkgrammar` turns the checker on.
-
-Releases follow `VERSION`. A push to `main` whose `VERSION` has no release
-yet, once the tests pass, makes the tag `v` + `VERSION` (`vL-2.6`) and the
-release "linkgram L-2.6": `linkgram-linux-x86_64.tar.gz`,
-`linkgram-windows-x86_64.zip` (each `make dist`'s folder, run unpacked
-during the build), the source and `SHA256SUMS`, with the text of
-`.github/release-notes.md`. To release, change `VERSION` (and this
-section) and push; tags are not made by hand.
 
 ## Tests (`make check`)
 
