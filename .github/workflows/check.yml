@@ -22,23 +22,6 @@ jobs:
         run: |
           if [ "${{ runner.os }}" = macOS ]; then brew install sbcl; else sudo apt-get update && sudo apt-get install -y sbcl; fi
       - run: make check
-      # The release: make dist's folder, tested where it is unpacked, away
-      # from the build it came from.
-      - name: Package for Linux
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          make dist
-          tar -czf linkgram-linux-x86_64.tar.gz -C build/dist linkgram
-          mkdir -p "$RUNNER_TEMP/unpacked"
-          tar -xzf linkgram-linux-x86_64.tar.gz -C "$RUNNER_TEMP/unpacked"
-          out=$(printf 'The cats ran.\n' | "$RUNNER_TEMP/unpacked/linkgram/build/linkgram-rasp")
-          printf '%s\n' "$out"
-          printf '%s\n' "$out" | grep -q '^(|ncsubj| |ran:2_v-d| |cats:1_n| _)$'
-      - if: matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@v7
-        with:
-          name: linkgram-linux
-          path: linkgram-linux-x86_64.tar.gz
       - name: Package and test after moving
         run: |
           make dist
@@ -50,7 +33,7 @@ jobs:
       - name: Archive
         if: runner.os == 'Linux'
         run: tar -czf linkgram-${{ matrix.platform }}.tar.gz -C build/dist linkgram
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux'
         with:
           name: linkgram-${{ matrix.platform }}
@@ -78,7 +61,7 @@ jobs:
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           $out = 'The cats ran.' | & "$env:RUNNER_TEMP\Parser test\linkgram\build\linkgram-rasp.exe"
           if ($LASTEXITCODE -ne 0 -or -not ($out -match 'ncsubj')) { throw 'Unpacked parser failed' }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linkgram-windows-amd64
           path: linkgram-windows-amd64.zip
@@ -89,8 +72,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: linkgram-*
           path: dist

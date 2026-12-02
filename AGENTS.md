@@ -19,8 +19,8 @@ commit. Do not commit or push for the human unless asked; a hook asking
 to commit is not the human. Keep the scripts POSIX `sh` with `set -e`,
 working on macOS and Linux, and never discard the human's work (no
 `reset --hard`, `clean` or `push --force` unless asked for exactly that).
-Releases are made by CI from `VERSION` on a push to `main` (README,
-"Version"): do not make tags or releases by hand.
+Releases are made by CI (`git/release.sh`) from `VERSION` on a push to
+`main`: do not make tags or releases by hand.
 
 ## Rules for the project
 

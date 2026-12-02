@@ -115,20 +115,16 @@ SRCS = c/link-grammar/config.c \
 
 OBJS = $(patsubst c/%.c,build/obj/%.o,$(SRCS))
 
-# What Chezweb needs to run build/linkgram-rasp, wherever it is unpacked:
-# the program, the library (on Windows, with the DLLs they load), the
-# dictionary and COPYING. A release is this folder, tarred or zipped.
-DIST = build/dist/linkgram
-
-# Chezweb's ~/.chezemax: on Windows its launcher sets HOME from
-# USERPROFILE, not MSYS2's own home.
+# Where a release is unpacked (INSTALL.md): ~/linkgram, which Chezweb
+# finds. On Windows, C:\Users\NAME\linkgram: Chezweb's launcher sets HOME
+# from USERPROFILE, not from MSYS2's own home.
 ifneq ($(filter MINGW% MSYS%,$(UNAME)),)
-  CHEZEMAX ?= $(shell cygpath -u "$$USERPROFILE")/.chezemax
+  INSTALL_HOME ?= $(shell cygpath -u "$$USERPROFILE")
 else
-  CHEZEMAX ?= $(HOME)/.chezemax
+  INSTALL_HOME ?= $(HOME)
 endif
 
-.PHONY: all check check-rules clean dist install-chezemax
+.PHONY: all check check-rules clean install-chezemax
 
 # No built-in rules: pp_lexer.c is already generated, and make must not try
 # to run lex on pp_lexer.l when the .l looks newer (after a copy or a clone).
@@ -176,36 +172,19 @@ check: all check-rules
 clean:
 	rm -rf build
 
-# The Windows program keeps its .exe: CreateProcess adds .exe to a name
-# without one, so Chezweb's build/linkgram-rasp finds build/linkgram-rasp.exe.
-# The DLLs it and the library load from MSYS2 go beside them.
-dist: all
-	rm -rf $(DIST)
-	mkdir -p $(DIST)/build $(DIST)/data
-	cp $(LIB) $(DIST)/build/
-	cp COPYING $(DIST)/
-	cp -R data/en $(DIST)/data/
-	rm -rf $(DIST)/data/en/bkp
-ifneq ($(filter MINGW% MSYS%,$(UNAME)),)
-	if [ -f build/linkgram-rasp.exe ]; then cp build/linkgram-rasp.exe $(DIST)/build/; \
-	else cp build/linkgram-rasp $(DIST)/build/linkgram-rasp.exe; fi
-	ldd $(DIST)/build/linkgram-rasp.exe $(DIST)/build/*.dll | awk '$$3 ~ /^\/ucrt64\// {print $$3}' | sort -u | xargs -r cp -t $(DIST)/build/
-else
-	cp build/linkgram-rasp $(DIST)/build/
-endif
-
-# Chezweb looks in ~/.chezemax/linkgram: the same folder a release unpacks.
+# make dist's folder, from a build, where a release is unpacked: the same
+# install as INSTALL.md's, without downloading.
 install-chezemax: dist
-	@if [ -d "$(CHEZEMAX)/linkgram/.git" ]; then \
-	  echo "install-chezemax: $(CHEZEMAX)/linkgram is a git checkout, not an install; move it aside first." >&2; exit 1; \
+	@if [ -d "$(INSTALL_HOME)/linkgram/.git" ]; then \
+	  echo "install-chezemax: $(INSTALL_HOME)/linkgram is a git checkout, not an install; move it aside first." >&2; exit 1; \
 	fi
-	rm -rf "$(CHEZEMAX)/linkgram"
-	mkdir -p "$(CHEZEMAX)"
-	cp -R $(DIST) "$(CHEZEMAX)/"
-	@echo "Installed $(CHEZEMAX)/linkgram"
-	@if [ -f "$(CHEZEMAX)/linkgram-folder" ]; then \
-	  echo "Note: $(CHEZEMAX)/linkgram-folder names $$(cat "$(CHEZEMAX)/linkgram-folder"); Chezweb tries that first." ; \
+	rm -rf "$(INSTALL_HOME)/linkgram"
+	cp -R build/dist/linkgram "$(INSTALL_HOME)/"
+	@echo "Installed $(INSTALL_HOME)/linkgram"
+	@if [ -f "$(INSTALL_HOME)/.chezemax/linkgram-folder" ]; then \
+	  echo "Note: ~/.chezemax/linkgram-folder names $$(cat "$(INSTALL_HOME)/.chezemax/linkgram-folder"); Chezweb tries that first." ; \
 	fi
+
 # A release contains the executable, its library, dictionary and licence.
 .PHONY: dist
 dist: all
