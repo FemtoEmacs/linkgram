@@ -26,6 +26,13 @@ working on macOS and Linux, and never discard the human's work (no
   Python, conda, Haskell, Quicklisp, Roswell, ASDF, C++, Flatpak or Snap.
   Libraries are vendored in `vendor/`, unchanged, with a VENDORED.md
   saying where they came from; users never need to know they exist.
+- `Dockerfile` is only an alternative for Windows users who would rather
+  not set up MSYS2 (the supported native path there); it does not change
+  what Linux/macOS/MSYS2 users need. It must keep generating the
+  `en_US.UTF-8` locale (`data/en/4.0.dict`'s declared locale) before
+  `make check` runs in it — without that locale, `tests/rasp-format.sh`'s
+  `café` check silently takes a different, wrong path through the
+  tokenizer instead of failing loudly.
 - In Lisp, do not muffle warnings; use `declaim` and `declare`.
 - The C program is the oracle: every phase is compared with it, and a
   difference is either fixed or explained in the README.

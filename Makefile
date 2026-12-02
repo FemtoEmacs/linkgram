@@ -115,7 +115,9 @@ SRCS = c/link-grammar/config.c \
 
 OBJS = $(patsubst c/%.c,build/obj/%.o,$(SRCS))
 
-.PHONY: all check check-rules clean
+CHEZEMAX_DIR ?= $(HOME)/.chezemax/linkgram-folder
+
+.PHONY: all check check-rules clean install-chezemax
 
 # No built-in rules: pp_lexer.c is already generated, and make must not try
 # to run lex on pp_lexer.l when the .l looks newer (after a copy or a clone).
@@ -162,3 +164,29 @@ check: all check-rules
 
 clean:
 	rm -rf build
+
+# Makes Chezweb find this build: a symlink, so a later `make` here keeps
+# Chezweb's folder current without reinstalling. On MINGW/MSYS there is no
+# home directory Chezweb can count on, so this asks for the folder instead
+# of guessing one.
+install-chezemax: all
+ifneq ($(filter MINGW% MSYS%,$(UNAME)),)
+	@printf 'Install into which chezemax folder? '; \
+	read dir; \
+	if [ -z "$$dir" ]; then echo "No folder given; not installing."; exit 1; fi; \
+	if [ -e "$$dir" ] && [ ! -L "$$dir" ]; then \
+	  echo "install-chezemax: $$dir already exists and is not a symlink; move it aside first." >&2; exit 1; \
+	fi; \
+	mkdir -p "$$(dirname "$$dir")"; \
+	rm -f "$$dir"; \
+	ln -s "$(CURDIR)" "$$dir"; \
+	echo "Linked $$dir -> $(CURDIR)"
+else
+	@if [ -e "$(CHEZEMAX_DIR)" ] && [ ! -L "$(CHEZEMAX_DIR)" ]; then \
+	  echo "install-chezemax: $(CHEZEMAX_DIR) already exists and is not a symlink; move it aside first." >&2; exit 1; \
+	fi
+	@mkdir -p "$(dir $(CHEZEMAX_DIR))"
+	@rm -f "$(CHEZEMAX_DIR)"
+	@ln -s "$(CURDIR)" "$(CHEZEMAX_DIR)"
+	@echo "Linked $(CHEZEMAX_DIR) -> $(CURDIR)"
+endif

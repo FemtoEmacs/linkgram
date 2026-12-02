@@ -1,0 +1,6 @@
+.git
+build/
+*.fasl
+git/next-commit.txt
+bkp/
+.DS_Store

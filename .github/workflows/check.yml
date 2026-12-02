@@ -37,3 +37,8 @@ jobs:
           make CC=gcc
           printf 'The cats ran.\n' | build/linkgram-rasp
           make CC=gcc -k check
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t linkgram .
