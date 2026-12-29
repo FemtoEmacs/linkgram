@@ -24,15 +24,15 @@
 
 (sb-alien::define-alien-callable lg-collect-message sb-alien:void
     ((e sb-sys:system-area-pointer) (data sb-sys:system-area-pointer))
-  (declare (ignore data))
+  ;; DATA (the handler's own pointer) is not used; a DECLARE here would
+  ;; not reach the callback's binding of it (SBCL 2.6 warns)
+  data
   (let ((text (%error-formatmsg e)))
     (push (sb-alien::c-string-to-string text :utf-8 'character) *messages*)
     (%free text)))
 
-(destructuring-bind (folder mode out) (rest sb-ext:*posix-argv*)
-  (%error-set-handler (sb-alien:alien-sap (sb-alien::alien-callable-function 'lg-collect-message))
-                      (sb-sys:int-sap 0))
-  (if (string= mode "lisp") (install-lisp-dictionary) (uninstall-lisp-dictionary))
+(defun dict-one (folder mode out)
+  "Open FOLDER's dictionary, read as MODE says, and write OUT's files."
   (%set-data-dir folder)
   (let* ((d (%dictionary-create "en"))
          (ok (not (zerop (sb-sys:sap-int d)))))
@@ -41,4 +41,24 @@
     (with-open-file (o (concatenate 'string out ".messages") :direction :output :if-exists :supersede
                                                              :external-format :utf-8)
       (dolist (m (reverse *messages*)) (print m o)))
+    (when (and ok (or (/= *dr-dictionaries* (if (string= mode "lisp") 1 0))
+                      (/= *ap-dictionaries* (if (string= mode "lisp") 1 0))))
+      (error "The dictionary's words were not made by the reader asked for"))
     (when ok (%dict-dump d (concatenate 'string out ".dump")))))
+
+(destructuring-bind (folder mode out) (rest sb-ext:*posix-argv*)
+  (%error-set-handler (sb-alien:alien-sap (sb-alien::alien-callable-function 'lg-collect-message))
+                      (sb-sys:int-sap 0))
+  (if (string= mode "lisp") (install-lisp-dictionary) (uninstall-lisp-dictionary))
+  ;; L-2.14i: compare native entries/expressions with independent C storage.
+  ;; L-2.17a: and with the words and expressions made in Lisp, which takes
+  ;; the descriptors' setup in Lisp too.
+  (let ((*lisp-storage* (string= mode "lisp")) (*lisp-condesc* (string= mode "lisp")))
+    (install-dictionary-storage)
+    (install-condesc)
+    ;; L-2.17d: and the patterns and the affix file; both match the
+    ;; patterns in Lisp, so that only the reading differs
+    (install-lisp-regex)
+    (install-token-data)
+    (install-word-patterns)
+    (dict-one folder mode out)))

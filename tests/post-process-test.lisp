@@ -1,0 +1,176 @@
+;;;; L-2.12: exact domains, rules, scores and linkage ordering against C.
+;;;; sbcl --script tests/post-process-test.lisp [one-sentence-per-line corpus]
+(load (merge-pathnames "../src/lg.lisp" *load-truename*))
+(in-package #:linkgram)
+;; L-2.16e: this test checks the parse that a C sentence drives (the
+;; components through C's entry points), not PARSE's sentence with no C
+;; sentence (tests/lisp-sentence-test.lisp)
+(setf *lisp-sentence-parse* nil)
+(defsap %pd-verify "lg_pp_verify" sb-alien:void (on sb-alien:int))
+(defsap %pd-reset-stats "lg_pp_reset_stats" sb-alien:void)
+(defsap %pd-stat "lg_pp_stat" sb-alien:unsigned-long-long (i sb-alien:int))
+(defsap %pd-seed "lg_ex_test_seed" sb-alien:void (s :sap) (n sb-alien:unsigned-int))
+(defsap %pd-set-twopass "lg_pp_test_twopass" sb-alien:void (o :sap) (n sb-alien:int))
+(defsap %pd-vmessage "linkage_get_violation_name" sb-sys:system-area-pointer (l :sap))
+(defvar *pd-checks* 0)
+(defun pd-check (ok message) (incf *pd-checks*) (unless ok (error "Post-processing test: ~A" message)))
+(defun pd-select (on &optional (verify on))
+  (let ((*lisp-post-process* on)) (install-post-process)) (%pd-verify (if verify 1 0)))
+(defun pd-signature (text &optional (seed 0))
+  (let ((s (%sentence-create text *dictionary*)))
+    (unwind-protect
+        (progn
+          (%pd-seed s seed)
+          (let* ((code (%sentence-parse s *options*))
+                 (r (when (plusp code) (linkage-result s text code (%null-count s) nil))))
+            (pd-check (zerop (%timer-expired *options*)) (list :timeout text))
+            (pd-check (>= code 0) (list :parser-error text))
+            (list code (loop for f below 4 collect (%pd-sget s f)) (%null-count s)
+              (when r (list (result-tree r) (coerce (result-words r) 'list)))
+              (loop for i below (%pd-sget s 0) for l = (%pd-linkage s i) collect
+                (list (loop for f below 8 collect (%pd-lget l f)) (%pd-cost l) (pd-string (%pd-vmessage l))
+                  (loop for j below (%pd-lget l 1) collect
+                    (list (%pd-link-end l j 0) (%pd-link-end l j 1) (pd-string (%pd-link-name l j)))))))))
+      (%sentence-delete s)
+      (pd-check (zerop (hash-table-count *post-process-states*)) "Postprocessor state released"))))
+(open-dictionary)
+(%pd-reset-stats)
+(let* ((file (or (second sb-ext:*posix-argv*) (namestring (merge-pathnames "tests/judge-sentences.txt" *root*))))
+       (sentences (with-open-file (in file :external-format :utf-8)
+                    (loop for text = (read-line in nil nil) while text unless (zerop (length text)) collect text)))
+       (start (get-internal-real-time)))
+  (dolist (config '(:complete :nulls :islands))
+    (%set-min-null *options* (if (eq config :complete) 0 1))
+    (%set-max-null *options* (if (eq config :complete) 0 2))
+    (%set-islands *options* (if (eq config :islands) 1 0))
+    (dolist (threshold '(1000 0))
+      (%pd-set-twopass *options* threshold)
+      (loop for text in sentences for i from 1 do
+        (let ((a (progn (pd-select nil) (pd-signature text)))
+              (b (progn (pd-select t) (pd-signature text))))
+          (pd-check (equal a b) (list :c-lisp-difference config threshold text a b)))
+        (when (zerop (mod i 250))
+          (format t "Post-processing ~A, two-pass threshold ~D: ~D/~D~%" config threshold i (length sentences)) (finish-output)))
+      (format t "Post-processing ~A threshold ~D: ~D full comparisons~%" config threshold (length sentences)) (finish-output)))
+  (pd-check (zerop (%pd-stat 5)) "No native oracle differences")
+  (dolist (i '(2 4 7 9 11 13)) (pd-check (plusp (%pd-stat i)) (list :coverage i)))
+  (format t "Exact domain/score/comparator/order checks: ~S; ~,1F seconds~%"
+          (loop for i in '(4 7 9 11 13) collect (%pd-stat i))
+          (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
+(%set-min-null *options* 0) (%set-max-null *options* 0) (%set-islands *options* 0)
+(%pd-set-twopass *options* 30)
+(pd-select t nil)
+(pd-check (null *post-process-errors*) "No unexpected Lisp post-processing errors")
+(format t "Post-processing corpus: ~D checks passed~%" *pd-checks*)
+
+(defsap %pd-fixture "lg_pp_fixture_new" sb-sys:system-area-pointer (mode sb-alien:int) (rule sb-alien:int) (variant sb-alien:int))
+(defsap %pd-fixture-linkage "lg_pp_fixture_linkage" sb-sys:system-area-pointer (f :sap))
+(defsap %pd-fixture-processor "lg_pp_fixture_processor" sb-sys:system-area-pointer (f :sap))
+(defsap %pd-fixture-run "lg_pp_fixture_run" sb-alien:int (f :sap) (twopass sb-alien:int))
+(defsap %pd-fixture-free "lg_pp_fixture_free" sb-alien:void (f :sap))
+(pd-select t)
+(defvar *pd-outcomes* (make-array '(6 2) :initial-element 0))
+(dotimes (mode 4)
+  (loop for rule from -1 below 5 do
+    (dotimes (variant 16)
+      (dotimes (two 2)
+        (let ((f (%pd-fixture mode rule variant)))
+          (unwind-protect
+              (let ((code (%pd-fixture-run f two)))
+                (pd-check (>= code 0) (list :fixture mode rule variant two))
+                (incf (aref *pd-outcomes* (1+ rule) code))
+                (when (= rule -1) (pd-check (zerop code) "Graph with no rules accepted"))
+                (when (= rule 0) (pd-check (= code 1) "Global contains-one rejects missing name")))
+            (%pd-fixture-free f)))))))
+(loop for rule from 1 to 4 do
+  (dotimes (code 2) (pd-check (plusp (aref *pd-outcomes* (1+ rule) code)) (list :rule-outcome rule code))))
+(pd-check (zerop (%pd-stat 5)) "All fixture domains, rules and names match C")
+(pd-check (plusp (%pd-stat 14)) "Domain names verified")
+(format t "768 graph/rule fixtures match C, including domain names~%")
+;; Seeded sampling and deliberately small limits exercise ranking/deduplication.
+(dolist (limit '(1 3 20))
+  (%set-linkage-limit *options* limit)
+  (dolist (seed '(0 42))
+    (dolist (text '("The man who came and the woman who left saw the cats and dogs."
+                    "Kicking dogs is fun." "The cat sleeps." "This sentence has problems problems."))
+      (let ((a (progn (pd-select nil) (pd-signature text seed)))
+            (b (progn (pd-select t) (pd-signature text seed))))
+        (pd-check (equal a b) (list :sample limit seed text))))))
+(%set-linkage-limit *options* 100)
+;; Independently translated parts can consume each other's native structures.
+(dolist (control '(*post-process-domain-in-lisp* *post-process-controller-in-lisp*
+                   *post-process-score-in-lisp* *post-process-rank-in-lisp*))
+  (dolist (text '("The cat sleeps." "The man who came left." "Kicking dogs is fun."))
+    (let ((a (progn (pd-select nil) (pd-signature text))))
+      (progv (list control) (list nil)
+        (pd-select t)
+        (pd-check (equal a (pd-signature text)) (list :mixed control text))))))
+;; Inject errors after native writes; no C fallback or partial retry is allowed.
+(dolist (name '(post-process-domain post-process-scan post-process-linkages
+                score-post-linkage compare-post-linkages sort-post-linkages))
+  (let ((saved (symbol-function name)) (errors *post-process-errors*) (calls 0))
+    (unwind-protect
+        (progn
+          (pd-select t nil) (%pd-reset-stats) (%pd-set-twopass *options* 0)
+          (setf (symbol-function name)
+                (lambda (&rest args)
+                  (prog1 (apply saved args) (incf calls) (error "expected post-processing failure"))))
+          (let* ((r (parse "The man saw the cat." :partial t :diagnostics t))
+                 (code (second (assoc "parser-code" (result-diagnostics r) :test #'string=))))
+            (pd-check (= calls 1) (list :failure-once name))
+            (pd-check (equal code "-3") (list :failure-code name))
+            (pd-check (zerop (hash-table-count *post-process-states*)) (list :failure-cleanup name))
+            (pd-check (= (length *post-process-errors*) (1+ (length errors))) (list :failure-recorded name))
+            (dolist (i '(0 15 17 18)) (pd-check (zerop (%pd-stat i)) (list :no-fallback name i)))))
+      (setf (symbol-function name) saved *post-process-errors* errors))))
+;; Change a score and a domain type after they have been published. The
+;; oracle must reject the changed native state before returning a verdict.
+(dolist (name '(score-post-linkage post-process-domain))
+  (let ((saved (symbol-function name)) (changed nil))
+    (unwind-protect
+        (progn
+          (pd-select t) (%pd-reset-stats)
+          (setf (symbol-function name)
+                (lambda (&rest args)
+                  (prog1 (apply saved args)
+                    (unless changed
+                      (if (eq name 'score-post-linkage)
+                          (progn (%pd-cost-set (first args) (+ 1.0f0 (%pd-cost (first args)))) (setf changed t))
+                          (let* ((p (first args)) (l (second args)) (n (pd-domain-count p)))
+                            (when (plusp n)
+                              (let ((r (pd-native-result p)))
+                                (if r (setf (pd-domain-type (aref (pd-result-domains r) 0)) (char-code #\z))
+                                    (%pd-domain p l 0 0 (char-code #\z)))) (setf changed t))))))))
+          (let ((r (parse "The cat sleeps." :partial t :diagnostics t)))
+            (pd-check changed (list :mutation-ran name))
+            (pd-check (equal "-3" (second (assoc "parser-code" (result-diagnostics r) :test #'string=))) (list :mutation-detected name))
+            (pd-check (plusp (%pd-stat 5)) (list :oracle-detected name))))
+      (setf (symbol-function name) saved))))
+;; A constituent-only callback error occurs after sentence_parse; it must
+;; return a Lisp error, rather than passing a null tree to the reader.
+(let ((saved (symbol-function 'post-process-domain)) (errors *post-process-errors*) (s +null+))
+  (unwind-protect
+      (progn
+        (pd-select t nil) (setf s (%sentence-create "The cat sleeps." *dictionary*))
+        (pd-check (plusp (%sentence-parse s *options*)) "Parse before constituent failure")
+        (setf (symbol-function 'post-process-domain) (lambda (&rest args) (declare (ignore args)) (error "expected constituent failure")))
+        (pd-check (handler-case (progn (linkage-result s "The cat sleeps." 1 0 nil) nil) (error () t)) "Constituent failure reported"))
+    (setf (symbol-function 'post-process-domain) saved *post-process-errors* errors)
+    (unless (null-sap s) (%sentence-delete s))))
+(pd-check (zerop (hash-table-count *post-process-states*)) "All postprocessor states released")
+(%pd-set-twopass *options* 30) (pd-select t nil)
+(format t "Post-processing fixtures, sampling, mixed backends, mutations and failures: ~D total checks passed~%" *pd-checks*)
+;; Domain names have their own callback, requested lazily by the output API.
+(let ((saved (symbol-function 'post-domain-names)) (errors *post-process-errors*)
+      (f (%pd-fixture 0 -1 0)))
+  (unwind-protect
+      (progn
+        (pd-select t nil)
+        (setf (symbol-function 'post-domain-names)
+              (lambda (&rest args) (prog1 (apply saved args) (error "expected domain-name failure"))))
+        (pd-check (= -1 (%pd-fixture-run f 0)) "Domain-name callback failure propagated"))
+    (setf (symbol-function 'post-domain-names) saved *post-process-errors* errors)
+    (%pd-fixture-free f)))
+(pd-check (zerop (hash-table-count *post-process-states*)) "Domain-name failure releases state")
+(pd-check (null *post-process-errors*) "No unhandled post-processing errors")
+(format t "PASS post-processing: ~D checks~%" *pd-checks*)

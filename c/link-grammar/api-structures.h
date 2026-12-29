@@ -76,6 +76,7 @@ struct Cost_Model_s
 
 struct Resources_s
 {
+	Parse_Options native_option;
 	int    max_parse_time;  /* in seconds */
 	size_t max_memory;      /* in bytes */
 	double time_when_parse_started;
@@ -89,6 +90,9 @@ struct Resources_s
 
 struct Parse_Options_s
 {
+	bool native_options;
+	bool native_option_error;
+	char *so_debug,*so_test,*so_result[3]; /* Explicit owned string views. */
 	/* General options */
 	short verbosity;       /* Level of detail to give about the computation 0 */
 	char * debug;          /* Comma-separated function names to debug "" */
@@ -138,10 +142,19 @@ struct word_queue_s
 
 struct Sentence_s
 {
+	bool native_sentence;
 	Dictionary  dict;           /* Words are defined from this dictionary */
 	const char *orig_sentence;  /* Copy of original sentence */
+	bool native_tokens; /* Canonical graph/slots owned by Lisp. */
+	bool lisp_x_pending; /* L-2.15d: the X nodes and their expressions are Lisp's; no C copies yet. */
+	bool lisp_words_pending; /* L-2.15g: the words (Gwords) and the slots' words are Lisp's; no C copies yet. */
 	bool lisp_tokenized;        /* L-1.5: valid UTF-8 handled by Lisp */
-	bool lisp_tokenizer_error;  /* Never retry a partly built graph in C */
+	bool lisp_tokenizer_error;   /* Never retry a partly built graph in C */
+	bool lisp_post_process_error;
+	bool lisp_extraction_error;
+	bool lisp_fast_match_error;
+	bool lisp_count_error;
+	bool lisp_power_prune_error; /* Never count partly pruned disjuncts */
 	size_t length;              /* Number of words */
 	Word  *word;                /* Array of words after tokenization */
 	String_set *   string_set;  /* Used for assorted strings */
@@ -157,6 +170,8 @@ struct Sentence_s
 
 	/* Connector encoding, packing & sharing. */
 	size_t min_len_encoding;     /* Encode from this sentence length. */
+	uint64_t native_dc_id;
+	bool lisp_parse_views_pending; /* L-2.15a: the block for parsing has no C copies yet. */
 	void *dc_memblock;           /* For packed disjuncts & connectors. */
 	unsigned int num_disjuncts;  /* Number of disjuncts in dc_memblock. */
 

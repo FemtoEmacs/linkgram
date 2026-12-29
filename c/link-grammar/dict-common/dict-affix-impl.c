@@ -16,6 +16,7 @@
 #include "dict-affix-impl.h"
 #include "dict-api.h"
 #include "dict-common.h"
+#include "native-dictionary.h"
 #include "print/print-util.h"           // patch_subscript_mark
 #include "regex-morph.h"
 #include "string-set.h"
@@ -240,6 +241,7 @@ bool afdict_init(Dictionary dict)
 		{
 			const char *last = 0x0;
 			size_t len = 0;
+			if (!lg_nd_tree(dict)) return false;
 			get_dict_affixes(dict, dict->root, ac->string[0][0], &last, &len);
 		}
 		else
@@ -357,7 +359,7 @@ bool afdict_init(Dictionary dict)
 			ac = AFCLASS(afdict, affix_strippable[i]);
 			if (0 < ac->length)
 			{
-				qsort(ac->string, ac->length, sizeof(char *), split_order);
+				lg_qsort(ac->string, ac->length, sizeof(char *), split_order);
 			}
 		}
 	}
@@ -404,7 +406,7 @@ bool afdict_init(Dictionary dict)
 		/* Longer subwords have priority over shorter ones,
 		 * reverse-sort by length.
 		 * XXX mprefix_split() for Hebrew depends on that. */
-		qsort(ac->string, ac->length, sizeof(char *), revcmplen);
+		lg_qsort(ac->string, ac->length, sizeof(char *), revcmplen);
 	}
 #endif /* AFDICT_ORDER_NOT_PRESERVED */
 

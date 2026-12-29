@@ -85,7 +85,7 @@ static bool is_entity(Dictionary dict, const char * str)
 	const char * regex_name;
 	if (word_contains(dict, str, ENTITY_MARKER) == 1)
 		return true;
-	regex_name = match_regex(dict->regex_root, str);
+	regex_name = match_regex(lg_ap_views(dict)->regex_root, str);
 	if (NULL == regex_name) return false;
 	return word_contains(dict, regex_name, ENTITY_MARKER);
 }
@@ -383,7 +383,7 @@ static bool is_afdict_punc(const Dictionary afdict, const char *word)
 
 static bool regex_guess(Dictionary dict, const char *word, Gword *gword)
 {
-		const char *regex_name = match_regex(dict->regex_root, word);
+		const char *regex_name = match_regex(lg_ap_views(dict)->regex_root, word);
 		if ((NULL != regex_name) && dict_has_word(dict, regex_name))
 		{
 			gword->status |= WS_REGEX;
@@ -751,7 +751,7 @@ Gword *issue_word_alternative(Sentence sent, Gword *unsplit_word,
 				if (MT_PUNC == morpheme_type) /* It's a terminal token */
 					tokenization_done(sent, subword);
 
-				if (!sent->dict->affix_table->pre_suf_class_exists && last_split &&
+				if (!lg_ap_views(sent->dict->affix_table)->pre_suf_class_exists && last_split &&
 				    !(sent->dict->affix_table && sent->dict->affix_table->anysplit))
 				{
 					/* XXX The "tr" and "kz" dictionaries depend on specifying
@@ -3554,7 +3554,21 @@ int lg_tok_is_macro(const char *w) { return is_macro(w); }
 link_public_api(const char *) lg_tok_match_regex(Sentence sent, const char *w);
 const char *lg_tok_match_regex(Sentence sent, const char *w)
 {
-	return match_regex(sent->dict->regex_root, w);
+	return match_regex(lg_ap_views(sent->dict)->regex_root, w);
+}
+
+/* linkgram (L-2.15i): the first nodes of the dictionary's chain of
+ * patterns and of the class's pattern RNUM (src/tokenize.lisp keeps them,
+ * with lg_rx_node()). */
+link_public_api(const Regex_node *) lg_tok_regex_root(Sentence sent);
+const Regex_node *lg_tok_regex_root(Sentence sent)
+{
+	return lg_ap_views(sent->dict)->regex_root;
+}
+link_public_api(const Regex_node *) lg_tok_afclass_regex(Sentence sent, int cn, int rnum);
+const Regex_node *lg_tok_afclass_regex(Sentence sent, int cn, int rnum)
+{
+	return AFCLASS(sent->dict->affix_table, cn)->regex[rnum];
 }
 
 /* The affix table's classes (AFDICT_*). */
@@ -3692,7 +3706,7 @@ WG_API(void, lg_wg_set_label, (Sentence s,Gword *w,const char *text)) {
  w->label=string_set_add(text,s->string_set);
 }
 WG_API(int, lg_wg_infix, (Sentence s)) {return (unsigned char)INFIX_MARK(s->dict->affix_table);}
-WG_API(int, lg_wg_pre_suf, (Sentence s)) {return s->dict->affix_table && s->dict->affix_table->pre_suf_class_exists;}
+WG_API(int, lg_wg_pre_suf, (Sentence s)) {return s->dict->affix_table && lg_ap_views(s->dict->affix_table)->pre_suf_class_exists;}
 WG_API(int, lg_wg_alpha, (Sentence s,int cp)) {return 0!=iswalpha_l((wint_t)cp,s->dict->lctype);}
 WG_API(void, lg_wg_hierarchy, (Gword *w,Gword **pairs,unsigned int n)) {
  free((void *)w->hier_position);Gword **a=malloc((n+1)*sizeof(*a));

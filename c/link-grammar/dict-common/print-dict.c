@@ -17,6 +17,7 @@
 
 #include "api-structures.h"             // Parse_Options_s  (seems hacky to me)
 #include "dict-common.h"
+#include "native-dictionary.h"
 #include "dict-defines.h"
 #include "dict-file/word-file.h"
 #include "dict-file/read-dict.h"
@@ -94,7 +95,8 @@ static void print_expression_tag_start(Dictionary dict, dyn_str *e, const Exp *n
 			if (*indent < 0) break;
 			dyn_ensure_empty_line(e);
 			for(int i = 0; i < *indent; i++) dyn_strcat(e, " ");
-			dyn_strcat(e, dict->macro_tag->name[n->tag_id]);
+			if (lg_nd_tree(dict)) /* the macros' names */
+				dyn_strcat(e, dict->macro_tag->name[n->tag_id]);
 			dyn_strcat(e, ": ");
 			*(indent) += MACRO_INDENTATION;
 			break;
@@ -439,7 +441,7 @@ static const char *stringify_Exp_tag(Exp *e, Dictionary dict)
 				{
 					snprintf(tag_info, sizeof(tag_info), " macro_tag");
 				}
-				else
+				else if (lg_nd_tree(dict))
 				{
 					snprintf(tag_info, sizeof(tag_info), " macro_tag=%s",
 					       dict->macro_tag->name[e->tag_id]);
@@ -709,7 +711,7 @@ static void dyn_print_disjunct_list(dyn_str *s, const Disjunct *dj,
 					*i++ = c->exp_pos;
 				*i = -1;
 
-				qsort(exp_pos, ccnt-1, sizeof(int), ascending_int);
+				lg_qsort(exp_pos, ccnt-1, sizeof(int), ascending_int);
 
 				cmacro_context cmc = {
 					.dict = criterion->dict,
@@ -1287,7 +1289,7 @@ static char *display_word_info(Dictionary dict, const char *word,
 	}
 
 	/* Recurse, if it's a regex match */
-	regex_name = match_regex(dict->regex_root, word);
+	regex_name = match_regex(lg_ap_views(dict)->regex_root, word);
 	if (regex_name)
 	{
 		return display_word_info(dict, regex_name, arg);
@@ -1327,7 +1329,7 @@ static char *display_word_expr(Dictionary dict, const char *word,
 	}
 
 	/* Recurse, if it's a regex match */
-	regex_name = match_regex(dict->regex_root, word);
+	regex_name = match_regex(lg_ap_views(dict)->regex_root, word);
 	if (regex_name)
 	{
 		return display_word_expr(dict, regex_name, arg);

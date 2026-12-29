@@ -18,6 +18,7 @@
 #include "dict-common/dict-structures.h"
 #include "dict-common/regex-morph.h"    // match_regex
 #include "disjunct-utils.h"
+#include "native-disjunct-data.h"
 #include "memory-pool.h"
 #include "prepare/build-disjuncts.h"
 #include "print/print-util.h"
@@ -165,6 +166,7 @@ void free_sentence_disjuncts(Sentence sent, bool category_too)
 	if (NULL != sent->dc_memblock)
 	{
 		if (category_too) free_categories(sent);
+		lg_kd_release(sent->native_dc_id);sent->native_dc_id=0;
 		free(sent->dc_memblock);
 		sent->dc_memblock = NULL;
 	}
@@ -869,11 +871,9 @@ static Disjunct *pack_disjuncts(Sentence sent, Tracon_sharing *ts,
  * @param is_pruning TRUE if invoked for pruning, FALSE if invoked for parsing.
  * @return The said context descriptor.
  */
-static Tracon_sharing *pack_sentence_init(Sentence sent, bool is_pruning)
+static Tracon_sharing *pack_sentence_init_counts(Sentence sent, bool is_pruning,
+                                                 unsigned int dcnt, unsigned int ccnt)
 {
-	unsigned int dcnt = 0, ccnt = 0;
-	count_disjuncts_and_connectors(sent, &dcnt, &ccnt);
-
 	size_t dsize = dcnt * sizeof(Disjunct);
 	if (sizeof(Disjunct) != 64)
 		dsize = ALIGN(dsize, sizeof(Connector));
@@ -942,7 +942,7 @@ static Tracon_sharing *pack_sentence_init(Sentence sent, bool is_pruning)
 	{
 		/* The disjunct & connector content is stored in dc_memblock.
 		 * It will be freed at sentence_delete(). */
-		if (sent->dc_memblock) free(sent->dc_memblock);
+		if (sent->dc_memblock) {lg_kd_release(sent->native_dc_id);sent->native_dc_id=0;free(sent->dc_memblock);}
 		sent->dc_memblock = ts->memblock;
 		sent->num_disjuncts = ts->num_disjuncts;
 	}
@@ -950,9 +950,54 @@ static Tracon_sharing *pack_sentence_init(Sentence sent, bool is_pruning)
 	return ts;
 }
 
+static Tracon_sharing *pack_sentence_init(Sentence sent, bool is_pruning)
+{
+	unsigned int dcnt = 0, ccnt = 0;
+	count_disjuncts_and_connectors(sent, &dcnt, &ccnt);
+	return pack_sentence_init_counts(sent, is_pruning, dcnt, ccnt);
+}
+
+/* L-2.14q (linkgram): the block for pruning, when Lisp has built and
+ * packed the disjuncts (src/native-disjuncts.lisp): room for DCNT
+ * disjuncts and CCNT connectors, as if packed; lg_kd_adopt() then has
+ * Lisp write them, with the tracon list and per-word counts. */
+Tracon_sharing *pack_sentence_for_pruning_native(Sentence sent,
+                                                 unsigned int dcnt, unsigned int ccnt)
+{
+	Tracon_sharing *ts = pack_sentence_init_counts(sent, true, dcnt, ccnt);
+	/* Until Lisp writes the records, the room must hold no pointers: a
+	 * failed import still reaches the code that frees their categories. */
+	memset(ts->memblock, 0, ts->memblock_sz);
+	ts->dblock += dcnt;
+	ts->cblock += ccnt;
+	return ts;
+}
+
+/* L-2.14r (linkgram): the block for parsing, when Lisp has packed it from
+ * its pruned records (src/native-disjuncts.lisp): room for COUNTS[0]
+ * disjuncts and COUNTS[1] connectors, and the next tracon id in each
+ * direction (COUNTS[2], COUNTS[3]); lg_kd_adopt() then has Lisp write them. */
+Tracon_sharing *pack_sentence_for_parsing_native(Sentence sent,
+                                                 const unsigned int *counts)
+{
+	unsigned int dcnt = counts[0], ccnt = counts[1];
+	Tracon_sharing *ts = pack_sentence_init_counts(sent, false, dcnt, ccnt);
+	/* The tracon ids Lisp gave: alloc_count_context() sizes C's tables
+	 * from them. */
+	ts->next_id[0] = counts[2];
+	ts->next_id[1] = counts[3];
+	/* Until Lisp writes the records, the room must hold no pointers: a
+	 * failed import still reaches the code that frees their categories. */
+	memset(ts->memblock, 0, ts->memblock_sz);
+	ts->dblock += dcnt;
+	ts->cblock += ccnt;
+	return ts;
+}
+
 void free_tracon_sharing(Tracon_sharing *ts)
 {
 	if (NULL == ts) return;
+	if(ts->native_id && !ts->is_pruning)lg_kd_action(NULL,ts,5);
 
 	for (int dir = 0; dir < 2; dir++)
 	{
@@ -979,6 +1024,7 @@ void free_tracon_sharing(Tracon_sharing *ts)
 
 void free_tracon_memblock(Tracon_sharing *ts)
 {
+	lg_kd_release(ts->native_id);ts->native_id=0;
 	free(ts->memblock);
 	free_tracon_sharing(ts);
 }
@@ -1077,6 +1123,7 @@ Tracon_sharing *pack_sentence_for_parsing(Sentence sent)
 /* ============ Save and restore sentence disjuncts ============ */
 void *save_disjuncts(Sentence sent, Tracon_sharing *ts)
 {
+	if(ts->native_id){if(!lg_kd_action(sent,ts,3))sent->lisp_power_prune_error=true;return NULL;}
 	void *saved_memblock = malloc(ts->memblock_sz);
 	memcpy(saved_memblock, ts->memblock, ts->memblock_sz);
 
@@ -1090,6 +1137,7 @@ void *save_disjuncts(Sentence sent, Tracon_sharing *ts)
 
 void restore_disjuncts(Sentence sent, void *saved_memblock, Tracon_sharing *ts)
 {
+	if(ts->native_id){if(!lg_kd_action(sent,ts,4))sent->lisp_power_prune_error=true;return;}
 	if (NULL == saved_memblock) return;
 
 	for (WordIdx w = 0; w < sent->length; w++)

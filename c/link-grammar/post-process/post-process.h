@@ -37,8 +37,12 @@ void post_process_lkgs(Sentence, Parse_Options);
 
 void     do_post_process(Postprocessor *, Linkage, bool);
 void     post_process_free_data(PP_data * ppd);
+void     post_process_clear(Postprocessor *);
+bool     post_process_materialize(Postprocessor *, Linkage);
 bool     post_process_match(const char *, const char *);  /* utility function */
 
+bool lg_pp_verifying(void);
+void lg_pp_note(int);
 void compute_domain_names(Linkage);
 void linkage_free_pp_domains(Linkage);
 

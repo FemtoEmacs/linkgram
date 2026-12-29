@@ -193,14 +193,22 @@ and rule tests at translation milestone 6.")
 (defun version-line ()
   (coerce (format nil "Link Grammar ~A (linkgram, from Link Grammar 5.13.2)" *version*) 'simple-string))
 
+(load (merge-pathnames "added-rules.lisp" *load-truename*))
+
+(declaim (ftype (function (string) boolean) option-p))
+(defun option-p (name) (and (member name (rest sb-ext:*posix-argv*) :test #'string=) t))
+
 (declaim (ftype (function () t) rasp-main))
 (defun rasp-main ()
   "The program build/linkgram-rasp: sentences on standard input, one a line;
 their analyses on standard output, in RASP's form.  With --version, the
-version line alone (Chezweb shows it when it turns Link Grammar on)."
+version line alone (Chezweb shows it when it turns Link Grammar on).  With
+--suggest, the rules that would make each sentence acceptable; with
+--add-rule or --remove-rule, one rule on standard input is added to the
+user's or taken away (added-rules.lisp)."
   (let ((in #+win32 *standard-input* #-win32 (sb-sys:make-fd-stream 0 :input t :external-format :utf-8 :buffering :full))
         (out #+win32 *standard-output* #-win32 (sb-sys:make-fd-stream 1 :output t :external-format :utf-8 :buffering :full)))
-    (when (member "--version" (rest sb-ext:*posix-argv*) :test #'string=)
+    (when (option-p "--version")
       (write-line (version-line) out)
       (finish-output out)
       (sb-ext:exit :code 0))
@@ -214,11 +222,18 @@ version line alone (Chezweb shows it when it turns Link Grammar on)."
         (progn
           ;; more of a long sentence's linkages examined (lg.lisp)
           (let ((*linkage-limit* 10000)) (open-dictionary))
-          (loop for line = (read-line in nil nil)
-                while line
-                do (let ((text (string-trim '(#\Space #\Tab #\Return) line)))
-                     (when (plusp (length text))
-                       (write-rasp (parse text :partial t :diagnostics t) out))))
+          (cond
+            ((option-p "--add-rule") (change-rules in out t))
+            ((option-p "--remove-rule") (change-rules in out nil))
+            (t
+             (load-rules)
+             (loop for line = (read-line in nil nil)
+                   while line
+                   do (let ((text (string-trim '(#\Space #\Tab #\Return) line)))
+                        (when (plusp (length text))
+                          (if (option-p "--suggest")
+                              (write-suggestions text out)
+                              (write-rasp (values (parse-with-rules text *rules*)) out)))))))
           (finish-output out)
           (sb-ext:exit :code 0))
       (error (e)

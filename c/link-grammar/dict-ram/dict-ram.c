@@ -21,6 +21,7 @@
 #include "string-set.h"
 
 #include "dict-ram.h"
+#include "dict-common/native-dictionary.h"
 
 /* ======================================================================== */
 
@@ -252,11 +253,13 @@ rdictionary_lookup(Dict_node * restrict llist,
  */
 Dict_node * dict_node_lookup(const Dictionary dict, const char *s)
 {
-	return rdictionary_lookup(NULL, dict->root, s, false, dict_order_bare);
+	if (!lg_nd_tree(dict)) return NULL;
+	return lg_nd_lookup(dict, rdictionary_lookup(NULL, dict->root, s, false, dict_order_bare));
 }
 
 bool dict_node_exists_lookup(Dictionary dict, const char *s)
 {
+	if (!lg_nd_tree(dict)) return false;
 	return !!rdictionary_lookup(NULL, dict->root, s, true, dict_order_bare);
 }
 
@@ -275,7 +278,8 @@ bool dict_node_exists_lookup(Dictionary dict, const char *s)
  */
 Dict_node * strict_lookup_list(const Dictionary dict, const char *s)
 {
-	return rdictionary_lookup(NULL, dict->root, s, false, dict_order_strict);
+	if (!lg_nd_tree(dict)) return NULL;
+	return lg_nd_lookup(dict, rdictionary_lookup(NULL, dict->root, s, false, dict_order_strict));
 }
 
 /**
@@ -291,13 +295,15 @@ Dict_node * dict_node_wild_lookup(Dictionary dict, const char *s)
 	Dict_node * result;
 	char * stmp = strdupa(s);
 
+	if (!lg_nd_tree(dict)) return NULL;
+
 	/* It is not a SUBSCRIPT_DOT if it is at the end or before the wild-card.
 	 * E.g: "Dr.", "i.*", "." */
 	if ((NULL != ds) && ('\0' != ds[1]) && ((NULL == ws) || (ds > ws)))
 		stmp[ds-s] = SUBSCRIPT_MARK;
 
 	result = rdictionary_lookup(NULL, dict->root, stmp, false, dict_order_wild);
-	return result;
+	return lg_nd_lookup(dict, result);
 }
 
 /* ======================================================================== */
@@ -781,7 +787,7 @@ static void rprint_dictionary_data(Dict_node * n)
  */
 void print_dictionary_data(Dictionary dict)
 {
-	rprint_dictionary_data(dict->root);
+	if (lg_nd_publish(dict)) rprint_dictionary_data(dict->root);
 }
 
 /* ======================================================================= */

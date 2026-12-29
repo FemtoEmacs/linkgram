@@ -120,3 +120,118 @@ later. `lg_ep_match_oracle` exposes C's descriptor matcher solely for its
 independent test. The original C pruning is unchanged apart from pass and
 deleted-connector counters. C retains pooled expression storage and all
 later parser stages.
+
+L-2.12 adds post-processing, score and ranking callbacks in
+`post-process/post-process.c`, `linkage/score.c` and `parse/parse.c`.
+The original graph/domain algorithms, rules, controller, scoring and
+ranking remain as independent C oracles. `lg_pp_*` accesses native fields,
+publishes Lisp's domains, allocates/frees storage, or moves linkage blocks.
+C `qsort` still moves native records, using Lisp comparators. Domain ordering
+preserves the original comparator's asymmetric equal-size address test on
+each platform. The knowledge-file reader and constituent algorithms stay C.
+Verification compares complete ordered graph/domain structures, rule state,
+violations and rule-use counters; scores (including float bits), comparisons,
+ordering and domain names are also compared before returning a result.
+`api-structures.h`, `sentence.c` and `post-process/constituents.c` propagate
+callback failures without retry and guard a missing constituent tree.
+Small `lg_pp_fixture_*` graphs are test-only, independent of the dictionary.
+
+L-2.13 adds `lg_set_constituents` in `post-process/constituents.c`.
+The public `linkage_print_constituent_tree` dispatches to Lisp, which owns
+phrase generation, repairs, merging, tree parsing, spans and printing.
+The original C functions are unchanged behind the oracle entry point.
+`lg_ct_prepare/clear` enter the existing post-processing dispatcher and
+release its native domains; getters expose words/domain starts.
+`lg_ct_output_new` allocates the public result string, which the C wrapper
+frees if the callback fails, even after writing it. C output ownership
+remains compatible with `linkage_free_constituent_tree_str`.
+Verification uses a separate native sentence/postprocessor and restores
+shared rule-use counts. Test checkpoints compare all initialized phrase
+fields and word types; the original C node reader checks spans. Final
+printed bytes are compared in every display mode. Checkpoint objects,
+span strings and failed output are freed on both success and failure.
+
+The first L-2.14 storage pass adds Lisp-owned memo tables, skip vectors,
+candidate caches, matcher tables/stacks and extraction forests. The C
+contexts remain opaque handles. Count lookup returns a borrowed scalar
+cell only to existing C readers that immediately copy its value; no Lisp
+object address is stored in C. Native runs bypass C workspace allocation.
+Verification and explicitly selected C algorithms receive compatibility
+views. Memo traces serialize actual Lisp entries using C's text I/O so
+newline conventions match on Windows too. Context destructors drop Lisp
+registries and free any C cache views. Matcher headers route C element/pop
+calls to the Lisp stack; forest C copies are materialized only on demand.
+The remaining dictionary, sentence, connector, linkage and domain storage
+is listed in `../NATIVE-STORAGE.md`. This is an in-progress migration.
+
+L-2.14i adds `dict-common/native-dictionary.c` and its header. The completed
+ordinary dictionary transfers entries and expression DAGs to Lisp, then
+frees the import expression pool. RAM lookups and dictionary dumps request
+explicit C expression views. Dictionary destruction releases the native
+owner. At that checkpoint the C matching index, connector descriptors, affix/dialect metadata
+and generation categories remain in C. With no storage callbacks installed,
+the original C dictionary path is unchanged.
+
+L-2.14j adds `native-token-data.c/.h`: canonical graph/slot import and
+explicit C parser views, native affix/dialect table boundaries, option-cost
+transfer/accessors and cleanup callbacks. `sentence.c` transfers token data
+after lookup and rejects failed views. `dictionary.c` transfers metadata;
+dictionary dumping requests its views. `dialect.c` retains the C setup
+algorithm as the oracle and operates through temporary cost arrays.
+`dict-utils.c` and `lookup-exprs.c` read costs through the native accessor;
+`options.c` releases native option records on change/destruction. Existing
+C construction, regex compilation, random morphology, disjunct and linkage
+workspaces remain interoperability/derived-state consumers. No callbacks
+means the original C backend. Malformed UTF-8 keeps its raw-byte backend.
+
+L-2.14k adds `native-disjunct-data.c/.h` and native pruning accessors.
+Packed construction blocks transfer to Lisp and are replaced by explicit
+C views; shared connector tails retain native object identity. Native
+power-table groups replace the original C lists after import. Null/minimum-
+length maps, scalar pruning state and retry snapshots are Lisp-owned.
+The C pruning oracle captures its results at an explicit boundary.
+Cleanup releases owners on sentence destruction, retry teardown and failed
+imports/views. Connector descriptors, construction helpers and derived
+matching/counting/hash scratch remain C-side. Generation and malformed-byte
+backends retain their previous C storage.
+
+L-2.14l adds `native-linkage-data.c/.h` and `src/linkage-storage.lisp`.
+After extraction/morphology, linkage arrays transfer to Lisp owners and
+are replaced by explicit C views. Stable record IDs travel through view
+moves and release native records when linkages are destroyed. Display word
+construction is another import/export boundary. Native score and link
+readers bypass C fields; explicit C algorithms import their results at
+completion. Ranking and duplicate compaction own Lisp vectors. Platform
+qsort only sorts temporary scalar handles; padded handle slots preserve
+the original platform tie order. The verifier separately sorts original C
+records and compares identity/order/duplicate marks. Spare link capacity
+is preserved because the original equivalence comparator can read those
+cells for certain unequal-link-count candidates. Generation dictionaries
+and malformed-byte storage retain their original backend.
+
+L-2.14m moves rule-family and dictionary link-set construction into
+`src/pp-rules.lisp`, directly from native lexer tokens. C knowledge handles
+retain counts and optional views, with `native_rules` marking ownership.
+`pp_rules_refresh` is the explicit C algorithm/oracle boundary; legacy
+readers lazily materialize a cached view. Zero-initialized arrays and sets
+are destructible even if export fails midway. Failure clears the readiness
+flag so a partial view cannot be reused. Native pruning and checking share
+dictionary definitions without materializing these arrays. Rule-use counter
+shadows remain available for the verifier; ordinary native counters do not
+require C rule records. The original reader and an explicit test-only C
+builder selection preserve independent grammar/lexer oracle coverage.
+
+L-2.14n adds `native-sentence-data.c/.h` and `src/sentence-storage.lisp`.
+Sentence and option handles carry native ownership markers. Public option
+getters read Lisp values; original setter conversions capture only their
+changed field. Native string views are separately owned per option/getter.
+The native split/parse controllers use explicit C phase calls and publish/
+import metadata only at those boundaries. Native resources own limit and
+expiry decisions; C retains OS/C-space probes and diagnostic formatting.
+The public C sentence backend remains available when native storage is off,
+with a separate controller oracle for comparisons. It temporarily selects
+C resource state and restores/imports native owners afterward. Sampling
+support shares Lisp extraction arithmetic; numeric and extraction oracles
+explicitly shadow that callback with the original C implementation.
+This checkpoint does not remove classic_parse, C dictionary indices or
+morphology/display construction helpers. See ../NATIVE-STORAGE.md.

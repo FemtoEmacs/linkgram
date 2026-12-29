@@ -890,3 +890,54 @@ int __mingw_vprintf (const char * __restrict__ fmt, va_list vl)
 }
 #endif /* __MINGW32__ */
 /* ============================================================= */
+
+/* linkgram, L-2.17c.  C does not say how qsort() orders elements that
+ * compare equal: glibc's keeps their order, macOS's does not, and domains
+ * of the same size gave another constituent tree there.  This is glibc's
+ * merge sort: the first half sorted, the second half, then the merge, so
+ * the pairs compared are also the same (a comparison marks duplicate
+ * linkages).  ls-merge-sort (src/lisp-sentence.lisp) is its translation.
+ * Regression: tests/stable-sort-test.lisp. */
+static void merge_sort(char *b, size_t n, size_t size, char *tmp,
+                       int (*compare)(const void *, const void *))
+{
+	if (n <= 1) return;
+	size_t n1 = n / 2, n2 = n - n1;
+	char *b1 = b, *b2 = b + n1 * size, *out = tmp;
+	merge_sort(b1, n1, size, tmp, compare);
+	merge_sort(b2, n2, size, tmp, compare);
+	while (n1 > 0 && n2 > 0)
+	{
+		if (compare(b1, b2) <= 0) { memcpy(out, b1, size); b1 += size; n1--; }
+		else { memcpy(out, b2, size); b2 += size; n2--; }
+		out += size;
+	}
+	if (n1 > 0) memcpy(out, b1, n1 * size);
+	/* What is left of the second half is already in its place. */
+	memcpy(b, tmp, (n - n2) * size);
+}
+
+void lg_qsort(void *base, size_t n, size_t size,
+              int (*compare)(const void *, const void *))
+{
+	if (n <= 1) return;
+	char *tmp = malloc(n * size);
+	if (tmp == NULL)
+	{
+		prt_error("Fatal Error: No memory to sort %zu elements.\n", n);
+		exit(1);
+	}
+	merge_sort(base, n, size, tmp, compare);
+	free(tmp);
+}
+
+/* For the regression: sort N pairs of ints by the first one. */
+static int first_int(const void *a, const void *b)
+{
+	return *(const int *)a - *(const int *)b;
+}
+link_public_api(void) lg_sort_pairs(int *pairs, int n);
+void lg_sort_pairs(int *pairs, int n)
+{
+	lg_qsort(pairs, n, 2 * sizeof(int), first_int);
+}

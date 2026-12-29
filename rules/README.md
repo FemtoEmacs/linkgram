@@ -35,7 +35,7 @@ are dictionary comments and have no effect in ordinary parsing.
 Each configuration runs in a separate SBCL process in its own dictionary
 folder. Disabling removes all named regions from a disposable copy of
 `data/en/4.0.dict`; it never edits the working dictionary or your documents.
-The existing rhetorical rule has 15 examples, run twice: 30 checks.
+Each example of each rule is run twice.
 
 # Seeing diagnostics in Chezweb
 

@@ -15,6 +15,7 @@
 #include <stdlib.h>
 
 #include "api-structures.h"
+#include "native-disjunct-data.h"
 #include "connectors.h"
 #include "dict-common/dict-api.h"       // linkage_get_categories
 #include "dict-common/dict-affix.h"     // INFIX_MARK
@@ -23,6 +24,8 @@
 #include "disjunct-utils.h"
 #include "link-includes.h"
 #include "linkage.h"
+#include "native-linkage-data.h"
+#include "native-sentence-data.h"
 #include "lisjuncts.h"
 #include "sat-solver/sat-encoder.h"
 #include "string-set.h"
@@ -177,6 +180,7 @@ static inline bool is_morphology_link(const char *link_name)
  */
 static void remap_linkages(Linkage lkg, const int *remap)
 {
+	lg_lk_views(lkg); /* L-2.15e: C reads the linkage */
 	LinkIdx i, j;
 
 	for (i = 0, j = 0; i < lkg->num_links; i++)
@@ -221,6 +225,7 @@ static void remap_linkages(Linkage lkg, const int *remap)
 #define D_REE 7
 void remove_empty_words(Linkage lkg)
 {
+	lg_lk_views(lkg); /* L-2.15e: C reads the linkage */
 	size_t i, j;
 	Disjunct **cdj = lkg->chosen_disjuncts;
 	int *remap = alloca(lkg->num_words * sizeof(*remap));
@@ -314,6 +319,7 @@ void remove_empty_words(Linkage lkg)
 static void compute_chosen_words(Sentence sent, Linkage linkage,
                                  Parse_Options opts)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	WordIdx i;   /* index of chosen_words */
 	WordIdx j;
 	Disjunct **cdjp = linkage->chosen_disjuncts;
@@ -751,6 +757,7 @@ static void compute_chosen_words(Sentence sent, Linkage linkage,
 #define D_CGW 5
 void compute_generated_words(Sentence sent, Linkage linkage)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	Disjunct **cdjp = linkage->chosen_disjuncts;
 
 	linkage->word = malloc(linkage->num_words * sizeof(char *));
@@ -783,6 +790,8 @@ void compute_generated_words(Sentence sent, Linkage linkage)
 
 Linkage linkage_create(LinkageIdx k, Sentence sent, Parse_Options opts)
 {
+	if(!lg_so_sentence_action(sent,1))return NULL;
+	lg_so_option_publish(opts);if(opts->native_option_error)return NULL;
 	Linkage linkage;
 
 #if USE_SAT_SOLVER
@@ -799,12 +808,21 @@ Linkage linkage_create(LinkageIdx k, Sentence sent, Parse_Options opts)
 		linkage = &sent->lnkages[k];
 	}
 
+	/* L-2.15e: 5, the record's contents as C copies only when C reads them */
+	if(!lg_lk_action(linkage,5))return NULL;
+	/* L-2.14u (linkgram): Lisp makes the displayed words from the native
+	 * records when it can (src/native-linkage.lisp). */
+	int native = lg_lk_display(linkage, opts);
+	if (native < 0) {sent->lisp_post_process_error = true; return NULL;}
+	if (native == 1) return linkage;
+	if (!lg_kd_parse_views(sent)) return NULL; /* L-2.15a: C reads the chosen disjuncts */
 	/* Perform remaining initialization we haven't done yet...*/
 	if (!IS_GENERATION(sent->dict))
 		compute_chosen_words(sent, linkage, opts);
 
 	linkage->is_sent_long = (linkage->num_words >= opts->twopass_length);
 
+	if(linkage->native_linkage_id && !lg_lk_adopt(linkage))return NULL;
 	return linkage;
 }
 
@@ -827,6 +845,7 @@ size_t linkage_get_num_links(const Linkage linkage)
 
 static inline bool verify_link_index(const Linkage linkage, LinkIdx index)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	if (!linkage) return false;
 	if (index >= linkage->num_links) return false;
 	return true;
@@ -861,25 +880,30 @@ const char * linkage_get_link_label(const Linkage linkage, LinkIdx index)
 const char * linkage_get_link_llabel(const Linkage linkage, LinkIdx index)
 {
 	if (!verify_link_index(linkage, index)) return NULL;
+	if (!lg_kd_parse_views(linkage->sent)) return NULL; /* L-2.15a */
 	return connector_string(linkage->link_array[index].lc);
 }
 
 const char * linkage_get_link_rlabel(const Linkage linkage, LinkIdx index)
 {
 	if (!verify_link_index(linkage, index)) return NULL;
+	if (!lg_kd_parse_views(linkage->sent)) return NULL; /* L-2.15a */
 	return connector_string(linkage->link_array[index].rc);
 }
 
 const char ** linkage_get_words(const Linkage linkage)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	return linkage->word;
 }
 
 const char * linkage_get_disjunct_str(const Linkage linkage, WordIdx w)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	if (NULL == linkage) return "";
 	if (linkage->num_words <= w) return NULL; /* bounds-check */
 
+	if (!lg_kd_parse_views(linkage->sent)) return ""; /* L-2.15a */
 	/* dj will be null if the word wasn't used in the parse. */
 	Disjunct *dj = linkage->chosen_disjuncts[w];
 	if (NULL == dj) return "";
@@ -892,9 +916,11 @@ const char * linkage_get_disjunct_str(const Linkage linkage, WordIdx w)
 
 float linkage_get_disjunct_cost(const Linkage linkage, WordIdx w)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	Disjunct *dj;
 
 	if (linkage->num_words <= w) return 0.0; /* bounds-check */
+	if (!lg_kd_parse_views(linkage->sent)) return 0.0; /* L-2.15a */
 
 	dj = linkage->chosen_disjuncts[w];
 
@@ -910,6 +936,7 @@ float linkage_get_disjunct_cost(const Linkage linkage, WordIdx w)
 
 const char * linkage_get_word(const Linkage linkage, WordIdx w)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	if (!linkage) return NULL;
 	if (linkage->num_words <= w) return NULL; /* bounds-check */
 	return linkage->word[w];
@@ -917,6 +944,7 @@ const char * linkage_get_word(const Linkage linkage, WordIdx w)
 
 int linkage_unused_word_cost(const Linkage linkage)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	/* The sat solver (currently) fails to fill in info */
 	if (!linkage) return 0;
 	return linkage->lifo.unused_word_cost;
@@ -924,6 +952,7 @@ int linkage_unused_word_cost(const Linkage linkage)
 
 float linkage_disjunct_cost(const Linkage linkage)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	/* The sat solver (currently) fails to fill in info */
 	if (!linkage) return 0.0;
 	return linkage->lifo.disjunct_cost;
@@ -931,6 +960,7 @@ float linkage_disjunct_cost(const Linkage linkage)
 
 int linkage_link_cost(const Linkage linkage)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	/* The sat solver (currently) fails to fill in info */
 	if (!linkage) return 0;
 	return linkage->lifo.link_cost;
@@ -940,12 +970,14 @@ int linkage_link_cost(const Linkage linkage)
 
 WordIdx linkage_get_word_byte_start(const Linkage linkage, WordIdx w)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	if (linkage->num_words <= w) return (WordIdx)-1; /* bounds-check */
 	return linkage->wg_path_display[w]->start - linkage->sent->orig_sentence;
 }
 
 WordIdx linkage_get_word_byte_end(const Linkage linkage, WordIdx w)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	if (linkage->num_words <= w) return (WordIdx)-1; /* bounds-check */
 	return linkage->wg_path_display[w]->end - linkage->sent->orig_sentence;
 }
@@ -956,6 +988,7 @@ WordIdx linkage_get_word_byte_end(const Linkage linkage, WordIdx w)
 
 WordIdx linkage_get_word_char_start(const Linkage linkage, WordIdx w)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	if (linkage->num_words <= w) return (WordIdx)-1; /* bounds-check */
 	int pos = (int)(linkage->wg_path_display[w]->start - linkage->sent->orig_sentence);
 	char *sentchunk = strndupa(linkage->sent->orig_sentence, pos);
@@ -964,6 +997,7 @@ WordIdx linkage_get_word_char_start(const Linkage linkage, WordIdx w)
 
 WordIdx linkage_get_word_char_end(const Linkage linkage, WordIdx w)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	if (linkage->num_words <= w) return (WordIdx)-1; /* bounds-check */
 	int pos = (int)(linkage->wg_path_display[w]->end - linkage->sent->orig_sentence);
 	char *sentchunk = strndupa(linkage->sent->orig_sentence, pos);
@@ -972,9 +1006,11 @@ WordIdx linkage_get_word_char_end(const Linkage linkage, WordIdx w)
 
 const Category_cost *linkage_get_categories(const Linkage linkage, WordIdx w)
 {
+	lg_lk_views(linkage); /* L-2.15e: C reads the linkage */
 	if (NULL == linkage) return NULL;
 	if (linkage->num_words <= w) return NULL; /* bounds-check */
 
+	if (!lg_kd_parse_views(linkage->sent)) return NULL; /* L-2.15a */
 	Disjunct *dj = linkage->chosen_disjuncts[w];
 	if (dj->is_category == 0) return NULL;
 	return dj->category;

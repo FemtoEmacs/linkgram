@@ -43,7 +43,7 @@
           (/ (- (get-internal-real-time) start) internal-time-units-per-second)
           (length differing))
   ;; stage 3: the patterns were Lisp's, not the C library's
-  (format t "Its patterns in Lisp: ~D compiled, ~D matches asked by C~%"
+  (format t "Its patterns in Lisp: ~D compiled, ~D matched~%"
           (fill-pointer *patterns*) *regex-matches*)
   (dolist (d (subseq differing 0 (min 20 (length differing))))
     (format t "  ~S~%" d))

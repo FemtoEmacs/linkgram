@@ -90,6 +90,8 @@ int left_connector_count(Disjunct *);
 int right_connector_count(Disjunct *);
 
 Tracon_sharing *pack_sentence_for_pruning(Sentence);
+Tracon_sharing *pack_sentence_for_pruning_native(Sentence, unsigned int, unsigned int);
+Tracon_sharing *pack_sentence_for_parsing_native(Sentence, const unsigned int *);
 Tracon_sharing *pack_sentence_for_parsing(Sentence);
 void free_tracon_sharing(Tracon_sharing *);
 void free_tracon_memblock(Tracon_sharing *);
@@ -145,6 +147,7 @@ typedef struct
 
 struct tracon_sharing_s
 {
+	uint64_t native_id; /* Native owner; packed memory is a C view. */
 	union
 	{
 		void *memblock;          /* Memory block for disjuncts & connectors */

@@ -17,8 +17,11 @@
 #include <stdint.h>
 
 #include "post-process.h"
+#include "native-disjunct-data.h"
 
 #include "api-structures.h"
+#include "native-linkage-data.h"
+#include "native-sentence-data.h"
 #include "connectors.h"
 #include "error.h"
 #include "linkage/linkage.h"
@@ -29,6 +32,33 @@
 #include "resources.h"
 #include "string-set.h"
 
+/* L-2.12 callbacks. Rule decisions are Lisp's; native fields remain the
+ * interface consumed by the constituent builder and the retained oracle. */
+typedef int (*lg_pp_domain_fn)(Postprocessor *,Linkage,int);
+typedef int (*lg_pp_scan_fn)(Postprocessor *,Linkage);
+typedef int (*lg_pp_all_fn)(Sentence,Parse_Options);
+typedef int (*lg_pp_names_fn)(Postprocessor *,Linkage);
+typedef void (*lg_pp_release_fn)(Postprocessor *);
+static lg_pp_domain_fn lisp_pp_domain;
+static lg_pp_scan_fn lisp_pp_scan;
+static lg_pp_all_fn lisp_pp_all;
+static lg_pp_names_fn lisp_pp_names;
+static lg_pp_release_fn lisp_pp_release;
+static lg_pp_names_fn lisp_pp_export;
+static lg_pp_release_fn lisp_pp_clear;
+typedef int (*lg_pp_context_fn)(Postprocessor *);
+static lg_pp_context_fn lisp_pp_context;
+typedef int (*lg_pp_names_export_fn)(Linkage);
+typedef void (*lg_pp_names_release_fn)(uint64_t);
+static lg_pp_names_export_fn lisp_pp_names_export;
+static lg_pp_names_release_fn lisp_pp_names_release;
+typedef int (*lg_pp_scalar_fn)(Postprocessor *,int);
+static lg_pp_scalar_fn lisp_pp_scalar;
+static bool native_pp_storage;
+static TLS bool pp_verify;
+static TLS uint64_t pp_stats[24];
+static void post_process_scan_linkage(Postprocessor *,Linkage);
+static void linkage_set_domain_names(Postprocessor *,Linkage);
 #define PP_MAX_DOMAINS 128
 
 /**
@@ -94,16 +124,16 @@ static bool string_in_list(const char * s, const char * a[])
  * Return the name of the domain associated with the provided starting
  * link. Return -1 if link isn't associated with a domain.
  */
-static size_t find_domain_name(Postprocessor *pp, const char *link)
+static size_t find_domain_name(Postprocessor *pp,const char *link,Linkage l)
 {
-	size_t i, domain;
-	StartingLinkAndDomain *sllt = pp->knowledge->starting_link_lookup_table;
-	for (i=0;;i++)
-	{
-		domain = sllt[i].domain;
-		if (domain == SIZE_MAX) return SIZE_MAX;  /* hit the end-of-list sentinel */
-		if (post_process_match(sllt[i].starting_link, link)) return domain;
-	}
+ int n=pp_start_count(pp->knowledge);
+ if(n<0){l->sent->lisp_post_process_error=true;return SIZE_MAX;}
+ for(int i=0;i<n;i++) {
+  const char *name=pp_start_name(pp->knowledge,i);int domain=pp_start_type(pp->knowledge,i);
+  if(!name || domain<0){l->sent->lisp_post_process_error=true;return SIZE_MAX;}
+  if(post_process_match(name,link))return (size_t)domain;
+ }
+ return SIZE_MAX;
 }
 
 /** Returns true if domain d1 is contained in domain d2 */
@@ -230,6 +260,21 @@ void post_process_free_data(PP_data * ppd)
 	ppd->N_domains = 0;
 }
 
+void post_process_clear(Postprocessor *p)
+{
+ if(lisp_pp_clear) lisp_pp_clear(p);
+ post_process_free_data(&p->pp_data);
+}
+bool post_process_materialize(Postprocessor *p, Linkage l)
+{
+ if(lisp_pp_export && lisp_pp_export(p,l)<0) {
+  l->sent->lisp_post_process_error=true;
+  post_process_clear(p);
+  return false;
+ }
+ return true;
+}
+
 #ifdef THIS_FUNCTION_IS_NOT_CURRENTLY_USED
 static void connectivity_dfs(Postprocessor *pp, Linkage sublinkage,
                              int w, pp_linkset *ls)
@@ -258,7 +303,7 @@ static void clear_visited(PP_data *pp_data)
 	memset(pp_data->visited, 0, pp_data->num_words * sizeof(bool));
 }
 
-static bool apply_rules(PP_data *pp_data,
+static bool apply_rules(Postprocessor *pp, PP_data *pp_data,
                         bool (applyfn) (PP_data *, Linkage, pp_rule *),
                         Linkage sublinkage,
                         pp_rule *rule_array,
@@ -269,7 +314,8 @@ static bool apply_rules(PP_data *pp_data,
 	{
 		if (!applyfn(pp_data, sublinkage, &(rule_array[i])))
 		{
-			rule_array[i].use_count ++;
+			int group=rule_array==pp->knowledge->contains_one_rules?0:rule_array==pp->knowledge->contains_none_rules?1:rule_array==pp->knowledge->form_a_cycle_rules?2:3;
+			if(!pp_rule_use_add(pp->knowledge,group,i))sublinkage->sent->lisp_post_process_error=true;
 			return false;
 		}
 	}
@@ -290,7 +336,7 @@ apply_relevant_rules(Postprocessor *pp,
 	/* If we didn't accumulate link names for this sentence, we need
 	 *  to apply all rules. */
 	if (pp_linkset_population(pp->set_of_links_of_sentence) == 0) {
-		return apply_rules(pp_data, applyfn, sublinkage, rule_array, msg);
+		return apply_rules(pp, pp_data, applyfn, sublinkage, rule_array, msg);
 	}
 
 	/* We did, and we don't. */
@@ -694,6 +740,8 @@ static void left_depth_first_search(Postprocessor *pp, Linkage sublinkage,
  * an unstable qsort(). To work around this, the below does an
  * address compare to preserve order. I suppose this would break
  * if the heap was ever upside-down (!?)
+ * linkgram, L-2.17c: it does not work around macOS's qsort(), which moves
+ * the elements it compares; lg_qsort() (utilities.c) is stable everywhere.
  */
 static int domain_compare(const Domain * d1, const Domain * d2)
 {
@@ -756,7 +804,7 @@ static void build_domains(Postprocessor *pp, Linkage sublinkage)
 	}
 
 	/* sort the domains by size */
-	qsort((void *) pp_data->domain_array,
+	lg_qsort((void *) pp_data->domain_array,
 		pp_data->N_domains,
 		sizeof(Domain),
 		(int (*)(const void *, const void *)) domain_compare);
@@ -764,7 +812,8 @@ static void build_domains(Postprocessor *pp, Linkage sublinkage)
 	/* sanity check: all links in all domains have a legal domain name */
 	for (size_t d = 0; d < pp_data->N_domains; d++)
 	{
-		size_t i = find_domain_name(pp, pp_data->domain_array[d].string);
+		size_t i = find_domain_name(pp, pp_data->domain_array[d].string,sublinkage);
+		if(sublinkage->sent->lisp_post_process_error)return;
 		if (i == SIZE_MAX)
 			prt_error("Error: post_process(): Need an entry for %s in LINK_TYPE_TABLE\n",
 			          pp_data->domain_array[d].string);
@@ -839,6 +888,7 @@ internal_process(Postprocessor *pp, Linkage sublinkage, const char **msg)
 	/* build graph; confirm that it's legally connected */
 	build_graph(pp, sublinkage);
 	build_domains(pp, sublinkage);
+	if(sublinkage->sent->lisp_post_process_error)return 1;
 	build_domain_forest(&pp->pp_data, sublinkage);
 
 #if defined(CHECK_DOMAIN_NESTING)
@@ -855,9 +905,9 @@ internal_process(Postprocessor *pp, Linkage sublinkage, const char **msg)
 	if (!apply_relevant_rules(pp, apply_contains_none, sublinkage,
 	                          pp->knowledge->contains_none_rules,
 	                          pp->relevant_contains_none_rules, msg)) return 1;
-	if (!apply_rules(pp_data, apply_must_form_a_cycle, sublinkage,
+	if (!apply_rules(pp, pp_data, apply_must_form_a_cycle, sublinkage,
 	                 pp->knowledge->form_a_cycle_rules,msg)) return 1;
-	if (!apply_rules(pp_data, apply_bounded, sublinkage,
+	if (!apply_rules(pp, pp_data, apply_bounded, sublinkage,
 	                 pp->knowledge->bounded_rules, msg)) return 1;
 	return 0; /* This linkage satisfied all the rules */
 }
@@ -929,7 +979,33 @@ static void pp_new_domain_array(PP_data *pp_data)
  * read rules from path and initialize the appropriate fields in
  * a postprocessor structure, a pointer to which is returned.
  */
-Postprocessor * post_process_new(pp_knowledge * kno)
+static void pp_context_drop(Postprocessor *p)
+{
+ pp_linkset_close(p->set_of_links_of_sentence);p->set_of_links_of_sentence=NULL;
+ pp_linkset_close(p->set_of_links_in_an_active_rule);p->set_of_links_in_an_active_rule=NULL;
+ free(p->relevant_contains_one_rules);p->relevant_contains_one_rules=NULL;
+ free(p->relevant_contains_none_rules);p->relevant_contains_none_rules=NULL;
+}
+static void pp_context_view(Postprocessor *p)
+{
+ if(!p->set_of_links_of_sentence)p->set_of_links_of_sentence=pp_linkset_open(1024);
+ if(!p->set_of_links_in_an_active_rule)p->set_of_links_in_an_active_rule=pp_linkset_open(1024);
+ if(!p->relevant_contains_one_rules){p->relevant_contains_one_rules=malloc((p->knowledge->n_contains_one_rules+1)*sizeof(int));p->relevant_contains_one_rules[0]=-1;}
+ if(!p->relevant_contains_none_rules){p->relevant_contains_none_rules=malloc((p->knowledge->n_contains_none_rules+1)*sizeof(int));p->relevant_contains_none_rules[0]=-1;}
+}
+static int pp_context_raw(Postprocessor *p,int f)
+{
+ switch(f){case 0:return p->q_pruned_rules;case 1:return p->n_global_rules_firing;case 2:return p->n_local_rules_firing;case 3:return p->violation!=NULL;default:abort();}
+}
+static int pp_context_value(Postprocessor *p,int f)
+{
+ return p->native_context && lisp_pp_scalar?lisp_pp_scalar(p,f):pp_context_raw(p,f);
+}
+static bool pp_context_materialize(Postprocessor *p)
+{
+ return !p->native_context || !lisp_pp_context || lisp_pp_context(p)>=0;
+}
+static Postprocessor *post_process_new_storage(pp_knowledge *kno, bool native)
 {
 	Postprocessor *pp;
 	PP_data *pp_data;
@@ -939,16 +1015,12 @@ Postprocessor * post_process_new(pp_knowledge * kno)
 	pp = (Postprocessor *) malloc (sizeof(Postprocessor));
 	pp->knowledge = kno;
 	pp->string_set = string_set_create();
-	pp->set_of_links_of_sentence = pp_linkset_open(1024);
-	pp->set_of_links_in_an_active_rule = pp_linkset_open(1024);
-	pp->relevant_contains_one_rules =
-	      (int *) malloc ((pp->knowledge->n_contains_one_rules + 1)
-	                      *(sizeof pp->relevant_contains_one_rules[0]));
-	pp->relevant_contains_none_rules =
-	      (int *) malloc ((pp->knowledge->n_contains_none_rules + 1)
-	                      *(sizeof pp->relevant_contains_none_rules[0]));
-	pp->relevant_contains_one_rules[0] = -1;
-	pp->relevant_contains_none_rules[0] = -1;
+	pp->native_context=native;
+	pp->set_of_links_of_sentence=NULL;
+	pp->set_of_links_in_an_active_rule=NULL;
+	pp->relevant_contains_one_rules=NULL;
+	pp->relevant_contains_none_rules=NULL;
+	if(!native)pp_context_view(pp);
 	pp->violation = NULL;
 	pp->n_local_rules_firing = 0;
 	pp->n_global_rules_firing = 0;
@@ -956,6 +1028,8 @@ Postprocessor * post_process_new(pp_knowledge * kno)
 	pp->q_pruned_rules = false;
 
 	pp_data = &pp->pp_data;
+	memset(pp_data,0,sizeof(*pp_data));
+	if(native)return pp;
 	pp_data->vlength = PP_INITLEN;
 	pp_data->visited = (bool*) malloc(pp_data->vlength * sizeof(bool));
 	memset(pp_data->visited, 0, pp_data->vlength * sizeof(bool));
@@ -970,17 +1044,20 @@ Postprocessor * post_process_new(pp_knowledge * kno)
 	return pp;
 }
 
+Postprocessor *post_process_new(pp_knowledge *kno)
+{
+ return post_process_new_storage(kno,native_pp_storage && lisp_pp_domain);
+}
+
 void post_process_free(Postprocessor *pp)
 {
 	PP_data *pp_data;
 
 	/* frees up memory associated with pp, previously allocated by open */
 	if (pp == NULL) return;
+	if(lisp_pp_release)lisp_pp_release(pp);
 	string_set_delete(pp->string_set);
-	pp_linkset_close(pp->set_of_links_of_sentence);
-	pp_linkset_close(pp->set_of_links_in_an_active_rule);
-	free(pp->relevant_contains_one_rules);
-	free(pp->relevant_contains_none_rules);
+	pp_context_drop(pp);
 	pp->knowledge = NULL;
 	pp->violation = NULL;
 
@@ -998,7 +1075,7 @@ void post_process_free(Postprocessor *pp)
  * of a sentence), call this once for every generated linkage. Here we
  * simply maintain a set of "seen" link names for rule pruning, later on.
  */
-static void post_process_scan_linkage(Postprocessor *pp, Linkage linkage)
+static void post_process_scan_linkage_c(Postprocessor *pp, Linkage linkage)
 {
 	size_t i;
 	if (pp == NULL) return;
@@ -1009,23 +1086,23 @@ static void post_process_scan_linkage(Postprocessor *pp, Linkage linkage)
 	}
 }
 
-static size_t report_rule_use(pp_rule *set)
+static size_t report_rule_use(pp_knowledge *k,int group,pp_rule *set)
 {
 	size_t cnt = 0;
 	for (size_t i=0; set[i].msg != NULL; i++)
 	{
-		err_msg(lg_Debug, "Used: %d rule: %s\n", set[i].use_count, set[i].msg);
+		err_msg(lg_Debug, "Used: %d rule: %s\n", pp_rule_use_get(k,group,i), set[i].msg);
 		cnt++;
 	}
 	return cnt;
 }
 
-static size_t report_unused_rule(pp_rule *set)
+static size_t report_unused_rule(pp_knowledge *k,int group,pp_rule *set)
 {
 	size_t cnt = 0;
 	for (size_t i=0; set[i].msg != NULL; i++)
 	{
-		if (0 == set[i].use_count)
+		if (0 == pp_rule_use_get(k,group,i))
 		{
 			err_msg(lg_Debug, "Unused rule: %s\n", set[i].msg);
 			cnt++;
@@ -1045,22 +1122,22 @@ static void report_pp_stats(Postprocessor *pp)
 	kno = pp->knowledge;
 
 	err_msg(lg_Debug, "\nPP stats: form_a_cycle_rules\n");
-	rule_cnt += report_rule_use(kno->form_a_cycle_rules);
+	rule_cnt += report_rule_use(kno,2,kno->form_a_cycle_rules);
 
 	err_msg(lg_Debug, "\nPP stats: contains_one_rules\n");
-	rule_cnt += report_rule_use(kno->contains_one_rules);
+	rule_cnt += report_rule_use(kno,0,kno->contains_one_rules);
 
 	err_msg(lg_Debug, "\nPP stats: contains_none_rules\n");
-	rule_cnt += report_rule_use(kno->contains_none_rules);
+	rule_cnt += report_rule_use(kno,1,kno->contains_none_rules);
 
 	err_msg(lg_Debug, "\nPP stats: bounded_rules\n");
-	rule_cnt += report_rule_use(kno->bounded_rules);
+	rule_cnt += report_rule_use(kno,3,kno->bounded_rules);
 
 	err_msg(lg_Debug, "\nPP stats: Rules that were not used:\n");
-	unused_cnt += report_unused_rule(kno->form_a_cycle_rules);
-	unused_cnt += report_unused_rule(kno->contains_one_rules);
-	unused_cnt += report_unused_rule(kno->contains_none_rules);
-	unused_cnt += report_unused_rule(kno->bounded_rules);
+	unused_cnt += report_unused_rule(kno,2,kno->form_a_cycle_rules);
+	unused_cnt += report_unused_rule(kno,0,kno->contains_one_rules);
+	unused_cnt += report_unused_rule(kno,1,kno->contains_none_rules);
+	unused_cnt += report_unused_rule(kno,3,kno->bounded_rules);
 
 	err_msg(lg_Debug, "\nPP stats: %zu of %zu rules unused\n", unused_cnt, rule_cnt);
 }
@@ -1068,7 +1145,7 @@ static void report_pp_stats(Postprocessor *pp)
 /**
  * NB: linkage->link[i]->l=-1 means that this connector is to be ignored.
  */
-void do_post_process(Postprocessor *pp, Linkage sublinkage, bool is_long)
+static void do_post_process_c(Postprocessor *pp, Linkage sublinkage, bool is_long)
 {
 	const char *msg;
 	PP_data *pp_data;
@@ -1125,7 +1202,7 @@ void do_post_process(Postprocessor *pp, Linkage sublinkage, bool is_long)
 /**
  * This does basic post-processing for all linkages.
  */
-void post_process_lkgs(Sentence sent, Parse_Options opts)
+static void post_process_lkgs_c(Sentence sent, Parse_Options opts)
 {
 	size_t in;
 	size_t N_linkages_post_processed = 0;
@@ -1144,7 +1221,7 @@ void post_process_lkgs(Sentence sent, Parse_Options opts)
 		for (in=0; in < N_linkages_alloced; in++)
 		{
 			Linkage lkg = &sent->lnkages[in];
-			linkage_score(lkg, opts);
+			if(!lg_lk_action(lkg,3))return;linkage_score(lkg, opts);
 		}
 		return;
 	}
@@ -1167,6 +1244,7 @@ void post_process_lkgs(Sentence sent, Parse_Options opts)
 			if (lifo->N_violations) continue;
 
 			post_process_scan_linkage(pp, lkg);
+			if(sent->lisp_post_process_error)return;
 
 			if (((TCD-1) == in%TCD) && resources_exhausted(opts->resources)) break;
 		}
@@ -1181,7 +1259,9 @@ void post_process_lkgs(Sentence sent, Parse_Options opts)
 		if (lifo->N_violations) continue;
 
 		do_post_process(pp, lkg, twopass);
-		post_process_free_data(&pp->pp_data);
+		if(sent->lisp_post_process_error)return;
+		if(!pp_context_materialize(pp)){sent->lisp_post_process_error=true;return;}
+		post_process_clear(pp);
 
 		if (NULL != pp->violation)
 		{
@@ -1194,7 +1274,7 @@ void post_process_lkgs(Sentence sent, Parse_Options opts)
 		}
 		N_linkages_post_processed++;
 
-		linkage_score(lkg, opts);
+		if(!lg_lk_action(lkg,3))return;linkage_score(lkg, opts);
 		if (((TCD-1) == in%TCD) && resources_exhausted(opts->resources)) break;
 	}
 
@@ -1242,7 +1322,7 @@ static void free_domain_names(PP_domains *ppi)
 	ppi->num_domains = 0;
 }
 
-void linkage_free_pp_domains(Linkage lkg)
+static void free_pp_names_view(Linkage lkg)
 {
 	size_t j;
 	if (!lkg || !lkg->pp_domains) return;
@@ -1251,6 +1331,24 @@ void linkage_free_pp_domains(Linkage lkg)
 		free_domain_names(&lkg->pp_domains[j]);
 	free(lkg->pp_domains);
 	lkg->pp_domains = NULL;
+}
+
+void linkage_free_pp_domains(Linkage lkg)
+{
+ if(!lkg)return;
+ if(lkg->lisp_pp_names_id && lisp_pp_names_release)lisp_pp_names_release(lkg->lisp_pp_names_id);
+ lkg->lisp_pp_names_id=0;
+ free_pp_names_view(lkg);
+}
+static bool pp_names_materialize(Linkage lkg, bool refresh)
+{
+ if(!lkg->lisp_pp_names_id || (!refresh && lkg->pp_domains))return true;
+ if(!lisp_pp_names_export || lisp_pp_names_export(lkg)<0) {
+  lkg->sent->lisp_post_process_error=true;
+  linkage_free_pp_domains(lkg);
+  return false;
+ }
+ return true;
 }
 
 typedef struct D_type_list_s D_type_list;
@@ -1298,7 +1396,7 @@ static D_type_list ** build_type_array(PP_data *pp_data,
  * Store the domain names in the linkage. These are not needed
  * unless the user asks the domain names to be printed!
  */
-static void linkage_set_domain_names(Postprocessor *postprocessor,
+static void linkage_set_domain_names_c(Postprocessor *postprocessor,
                                      Linkage linkage)
 {
 	if (NULL == linkage) return;
@@ -1361,11 +1459,12 @@ void compute_domain_names(Linkage lkg)
 	if (lifo->N_violations) return;
 
 	// If pp_domains is set, it's been computed already
-	if (NULL != lkg->pp_domains) return;
+	if (NULL != lkg->pp_domains || lkg->lisp_pp_names_id) return;
 
 	do_post_process(pp, lkg, true);
+	if(lkg->sent->lisp_post_process_error)return;
 	linkage_set_domain_names(pp, lkg);
-	post_process_free_data(&pp->pp_data);
+	post_process_clear(pp);
 }
 
 static inline bool verify_link_index(const Linkage linkage, LinkIdx index)
@@ -1380,8 +1479,8 @@ static inline bool verify_link_index(const Linkage linkage, LinkIdx index)
  */
 int linkage_get_link_num_domains(const Linkage linkage, LinkIdx index)
 {
-	if (NULL == linkage->pp_domains) return -1;
 	if (!verify_link_index(linkage, index)) return -1;
+	if (!pp_names_materialize(linkage,false) || !linkage->pp_domains) return -1;
 	return linkage->pp_domains[index].num_domains;
 }
 
@@ -1390,8 +1489,8 @@ int linkage_get_link_num_domains(const Linkage linkage, LinkIdx index)
  */
 const char ** linkage_get_link_domain_names(const Linkage linkage, LinkIdx index)
 {
-	if (NULL == linkage->pp_domains) return NULL;
 	if (!verify_link_index(linkage, index)) return NULL;
+	if (!pp_names_materialize(linkage,false) || !linkage->pp_domains) return NULL;
 	return linkage->pp_domains[index].domain_name;
 }
 
@@ -1496,3 +1595,336 @@ const char ** linkage_get_link_domain_names(const Linkage linkage, LinkIdx index
     Modifications, 9/97 ALB:
      Deglobalization. Made code consistent with api.
    */
+
+/* Native storage and verification bridge for the Lisp postprocessor. */
+#include "disjunct-utils.h"
+#include "dict-common/dict-common.h"
+static pp_rule *lp_rules(pp_knowledge *k,int kind) {
+ switch(kind){case 0:return k->contains_one_rules;case 1:return k->contains_none_rules;case 2:return k->form_a_cycle_rules;case 3:return k->bounded_rules;default:abort();}
+}
+static size_t lp_nrules(pp_knowledge *k,int kind) {
+ switch(kind){case 0:return k->n_contains_one_rules;case 1:return k->n_contains_none_rules;case 2:return k->n_form_a_cycle_rules;case 3:return k->n_bounded_rules;default:abort();}
+}
+static int *lp_uses(pp_knowledge *k,int *set) {
+ size_t n=0;for(int g=0;g<4;g++)n+=lp_nrules(k,g);int *v=malloc((n?n:1)*sizeof(int));size_t i=0;
+ for(int g=0;g<4;g++)for(size_t j=0;j<lp_nrules(k,g);j++,i++){v[i]=pp_rule_use_get(k,g,j);if(v[i]<0 || (set && !pp_rule_use_set(k,g,j,set[i]))){free(v);return NULL;}}
+ return v;
+}
+static void lp_copy_set(pp_linkset *to,pp_linkset *from) {
+ if(!from)return;for(unsigned int h=0;h<from->hash_table_size;h++)for(pp_linkset_node *n=from->hash_table[h];n;n=n->next)pp_linkset_add(to,n->str);
+}
+static bool lp_same_set(pp_linkset *a,pp_linkset *b) {
+ if(pp_linkset_population(a)!=pp_linkset_population(b))return false;
+ if(!pp_linkset_population(a))return true;
+ for(unsigned int i=0;i<a->hash_table_size;i++)for(pp_linkset_node *p=a->hash_table[i];p;p=p->next) {
+  unsigned int h=37;const unsigned char *s=(const unsigned char *)p->str;if(islower(*s))s++;
+  while(is_connector_name_char(*s))h=*s+++31*h;
+  bool found=false;for(pp_linkset_node *q=b->hash_table[h%b->hash_table_size];q;q=q->next)if(!strcmp(p->str,q->str)){found=true;break;}
+  if(!found)return false;
+ }
+ return true;
+}
+static bool lp_same_lol(List_o_links *a,List_o_links *b,bool word) {
+ for(;a && b;a=a->next,b=b->next)if(a->link!=b->link || (word && a->word!=b->word))return false;
+ return !a && !b;
+}
+static bool lp_same_pp(Postprocessor *a,Postprocessor *b) {
+ if((!a->violation)!=(!b->violation) || (a->violation && strcmp(a->violation,b->violation))){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);return false;}
+ if(a->n_global_rules_firing!=b->n_global_rules_firing || a->n_local_rules_firing!=b->n_local_rules_firing || a->q_pruned_rules!=b->q_pruned_rules){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);return false;}
+ if(!lp_same_set(a->set_of_links_of_sentence,b->set_of_links_of_sentence) || !lp_same_set(a->set_of_links_in_an_active_rule,b->set_of_links_in_an_active_rule)){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);return false;}
+ for(int g=0;g<2;g++){int *x=g?a->relevant_contains_none_rules:a->relevant_contains_one_rules,*y=g?b->relevant_contains_none_rules:b->relevant_contains_one_rules;
+  for(size_t i=0;;i++){if(x[i]!=y[i]){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);return false;}if(x[i]==-1)break;}}
+ PP_data *x=&a->pp_data,*y=&b->pp_data;
+ if(x->num_words!=y->num_words || x->N_domains!=y->N_domains){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);return false;}
+ for(size_t w=0;w<x->num_words;w++)if(x->visited[w]!=y->visited[w] || !lp_same_lol(x->word_links[w],y->word_links[w],true)){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);return false;}
+ if(!lp_same_lol(x->links_to_ignore,y->links_to_ignore,true)){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);return false;}
+ for(size_t i=0;i<x->N_domains;i++) {
+  Domain *d=&x->domain_array[i],*e=&y->domain_array[i];
+  if(d->size!=e->size || d->start_link!=e->start_link || d->type!=e->type || strcmp(d->string,e->string) || !lp_same_lol(d->lol,e->lol,false)){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);fprintf(stderr,"domain %zu: Lisp %zu/%zu/%d/%s, C %zu/%zu/%d/%s\n",i,d->size,d->start_link,d->type,d->string,e->size,e->start_link,e->type,e->string);for(List_o_links *z=d->lol;z;z=z->next)fprintf(stderr," L%zu",z->link);for(List_o_links *z=e->lol;z;z=z->next)fprintf(stderr," C%zu",z->link);fprintf(stderr,"\n");return false;}
+  ptrdiff_t p=d->parent?d->parent-x->domain_array:-1,q=e->parent?e->parent-y->domain_array:-1;if(p!=q){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);return false;}
+  DTreeLeaf *u=d->child,*v=e->child;
+  for(;u && v;u=u->next,v=v->next)if(u->link!=v->link || u->parent-x->domain_array!=v->parent-y->domain_array){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);return false;}
+  if(u || v){fprintf(stderr,"PP oracle mismatch at line %d\n",__LINE__);return false;}
+ }
+ return true;
+}
+static Postprocessor *lp_clone(Postprocessor *p) {
+ Postprocessor *q=post_process_new_storage(p->knowledge,false);lp_copy_set(q->set_of_links_of_sentence,p->set_of_links_of_sentence);lp_copy_set(q->set_of_links_in_an_active_rule,p->set_of_links_in_an_active_rule);
+ q->q_pruned_rules=p->q_pruned_rules;q->violation=p->violation;q->n_local_rules_firing=p->n_local_rules_firing;q->n_global_rules_firing=p->n_global_rules_firing;
+ for(int g=0;g<2;g++){int *a=g?p->relevant_contains_none_rules:p->relevant_contains_one_rules,*b=g?q->relevant_contains_none_rules:q->relevant_contains_one_rules;
+  for(size_t i=0;;i++){b[i]=a[i];if(a[i]==-1)break;}}
+ return q;
+}
+void do_post_process(Postprocessor *p,Linkage l,bool is_long) {
+ if(!p || l->sent->lisp_post_process_error)return;
+ if((!lisp_pp_domain || pp_verify) && !lg_lk_reader(l))return; /* L-2.15a, L-2.15e */
+ if((!lisp_pp_domain || pp_verify) && !pp_rules_refresh(p->knowledge)){l->sent->lisp_post_process_error=true;return;}
+ if(!lisp_pp_domain) {if(!pp_context_materialize(p)){l->sent->lisp_post_process_error=true;return;}post_process_clear(p);pp_stats[0]++;do_post_process_c(p,l,is_long);return;}
+ Postprocessor *oracle=NULL;int *expected=NULL;
+ if(pp_verify) {
+ if(!pp_context_materialize(p)){l->sent->lisp_post_process_error=true;post_process_clear(p);return;}
+ oracle=lp_clone(p);int *before=lp_uses(p->knowledge,NULL);
+ if(!before){l->sent->lisp_post_process_error=true;post_process_free(oracle);return;}
+ /* Reference decisions use C counter fields, seeded with native totals.
+  * Restore those fields before returning to the authoritative Lisp owner. */
+ bool shadow=pp_rule_uses_shadow(true);
+ int *raw_before=lp_uses(p->knowledge,before);
+ do_post_process_c(oracle,l,is_long);
+ expected=lp_uses(p->knowledge,raw_before);
+ pp_rule_uses_shadow(shadow);free(before);free(raw_before);
+ if(l->sent->lisp_post_process_error){free(expected);post_process_free(oracle);post_process_clear(p);return;}
+}
+ pp_stats[1]++;if(lisp_pp_domain(p,l,is_long)<0)l->sent->lisp_post_process_error=true;
+ if(oracle) {
+  if(!l->sent->lisp_post_process_error && !pp_context_materialize(p))l->sent->lisp_post_process_error=true;
+  if(!l->sent->lisp_post_process_error)post_process_materialize(p,l);
+  int *actual=lp_uses(p->knowledge,NULL);if(!actual)l->sent->lisp_post_process_error=true;size_t n=0;for(int g=0;g<4;g++)n+=lp_nrules(p->knowledge,g);
+  if(!l->sent->lisp_post_process_error) {
+   if(!lp_same_pp(p,oracle) || memcmp(expected,actual,n*sizeof(int))) {pp_stats[5]++;l->sent->lisp_post_process_error=true;prt_error("Lisp post-processing domains, rules or state differ from C\n");}
+   else {pp_stats[4]++;pp_stats[13]+=p->pp_data.N_domains;}
+  }
+  free(expected);free(actual);post_process_free(oracle);
+ }
+ if(l->sent->lisp_post_process_error)post_process_clear(p);
+}
+static void post_process_scan_linkage(Postprocessor *p,Linkage l) {
+ if(!p)return;if(!lisp_pp_scan){if(!pp_rules_refresh(p->knowledge)){l->sent->lisp_post_process_error=true;return;}if(!pp_context_materialize(p)){l->sent->lisp_post_process_error=true;return;}post_process_scan_linkage_c(p,l);return;}
+ pp_stats[2]++;if(lisp_pp_scan(p,l)<0)l->sent->lisp_post_process_error=true;
+}
+void post_process_lkgs(Sentence s,Parse_Options o) {
+ if(!lg_so_sentence_action(s,2))return;
+ if((!lisp_pp_all || pp_verify) && !lg_lk_reader_all(s))return; /* L-2.15a, L-2.15e */
+ if(!lisp_pp_all) {pp_stats[17]++;post_process_lkgs_c(s,o);for(size_t i=0;i<s->num_linkages_alloced;i++)lg_lk_action(&s->lnkages[i],3);return;}
+ pp_stats[3]++;if(lisp_pp_all(s,o)<0)s->lisp_post_process_error=true;
+}
+static void linkage_set_domain_names(Postprocessor *p,Linkage l) {
+ if((!lisp_pp_names || pp_verify) && !lg_lk_reader(l))return; /* L-2.15a, L-2.15e */
+ if(!lisp_pp_names){if(!pp_context_materialize(p)){l->sent->lisp_post_process_error=true;return;}if(post_process_materialize(p,l))linkage_set_domain_names_c(p,l);return;}
+ struct Linkage_s oracle=*l;
+ if(pp_verify){if(!post_process_materialize(p,l))return;oracle.pp_domains=NULL;oracle.lisp_pp_names_id=0;linkage_set_domain_names_c(p,&oracle);}
+ pp_stats[12]++;if(lisp_pp_names(p,l)<0){l->sent->lisp_post_process_error=true;linkage_free_pp_domains(l);}
+ if(pp_verify) {
+  if(!l->sent->lisp_post_process_error)pp_names_materialize(l,true);
+  bool same=!l->sent->lisp_post_process_error && ((!oracle.pp_domains)==(!l->pp_domains));
+  if(same && oracle.pp_domains)for(size_t i=0;i<l->num_links && same;i++) {
+   PP_domains *a=&l->pp_domains[i],*b=&oracle.pp_domains[i];same=a->num_domains==b->num_domains;
+   for(int j=0;j<a->num_domains && same;j++)same=!strcmp(a->domain_name[j],b->domain_name[j]);
+  }
+  if(!same && !l->sent->lisp_post_process_error){pp_stats[5]++;l->sent->lisp_post_process_error=true;prt_error("Lisp domain names differ from C\n");}
+  else if(same) pp_stats[14]++;
+  linkage_free_pp_domains(&oracle);
+ }
+
+}
+#define LP_API(ret,name,args) link_public_api(ret) name args;ret name args
+LP_API(void,lg_set_post_process,(lg_pp_domain_fn d,lg_pp_scan_fn s,lg_pp_all_fn a,lg_pp_names_fn n,lg_pp_release_fn r)) {lisp_pp_domain=d;lisp_pp_scan=s;lisp_pp_all=a;lisp_pp_names=n;lisp_pp_release=r;}
+LP_API(void,lg_pp_storage_callbacks,(lg_pp_names_fn export,lg_pp_release_fn clear,int native)) {lisp_pp_export=export;lisp_pp_clear=clear;native_pp_storage=!!native;}
+LP_API(void,lg_pp_native_begin,(Postprocessor *p)) {
+ PP_data *d=&p->pp_data;post_process_free_data(d);
+ free(d->word_links);free(d->visited);free(d->domain_array);memset(d,0,sizeof(*d));
+}
+LP_API(size_t,lg_pp_storage_records,(Postprocessor *p)) {return p->pp_data.wowlen+p->pp_data.vlength+p->pp_data.domlen;}
+LP_API(void,lg_pp_context_callback,(lg_pp_context_fn f)) {lisp_pp_context=f;}
+LP_API(int,lg_pp_context_native,(Postprocessor *p)) {return p->native_context;}
+LP_API(void,lg_pp_context_drop,(Postprocessor *p)) {
+ if(p->native_context){pp_context_drop(p);p->q_pruned_rules=false;p->n_global_rules_firing=0;p->n_local_rules_firing=0;p->violation=NULL;}
+}
+LP_API(void,lg_pp_scalar_callback,(lg_pp_scalar_fn f)) {lisp_pp_scalar=f;}
+LP_API(void,lg_pp_fields_view,(Postprocessor *p,int pruned,int global,int local,int present,const char *message)) {
+ p->q_pruned_rules=!!pruned;p->n_global_rules_firing=global;p->n_local_rules_firing=local;
+ p->violation=present?string_set_add(message,p->string_set):NULL;
+}
+LP_API(int,lg_pp_context_raw,(Postprocessor *p,int field)) {return pp_context_raw(p,field);}
+LP_API(void,lg_pp_context_view,(Postprocessor *p)) {pp_context_drop(p);pp_context_view(p);}
+LP_API(void,lg_pp_context_name,(Postprocessor *p,int active,const char *name)) {
+ pp_linkset_add(active?p->set_of_links_in_an_active_rule:p->set_of_links_of_sentence,string_set_add(name,p->string_set));
+}
+LP_API(unsigned int,lg_pp_context_records,(Postprocessor *p)) {
+ return !!p->set_of_links_of_sentence+!!p->set_of_links_in_an_active_rule+!!p->relevant_contains_one_rules+!!p->relevant_contains_none_rules;
+}
+LP_API(bool,lg_pp_verifying,(void)) {return pp_verify;}
+LP_API(void,lg_pp_note,(int n)) {pp_stats[n]++;}
+LP_API(void,lg_pp_verify,(int on)) {pp_verify=!!on;}
+LP_API(void,lg_pp_reset_stats,(void)) {memset(pp_stats,0,sizeof(pp_stats));}
+LP_API(uint64_t,lg_pp_stat,(int i)) {return pp_stats[i];}
+LP_API(void,lg_pp_fail,(Linkage l)) {l->sent->lisp_post_process_error=true;}
+LP_API(void,lg_pp_fail_sent,(Sentence s)) {s->lisp_post_process_error=true;}
+LP_API(int,lg_pp_failed,(Sentence s)) {return s->lisp_post_process_error;}
+LP_API(pp_linkset *,lg_pp_kset,(Postprocessor *p,int i)) {
+ pp_knowledge *k=p->knowledge;if(!pp_rules_materialize(k))return NULL;switch(i){case 0:return k->domain_starter_links;case 1:return k->urfl_domain_starter_links;case 2:return k->urfl_only_domain_starter_links;case 3:return k->domain_contains_links;case 4:return k->must_form_a_cycle_links;case 5:return k->restricted_links;case 6:return k->ignore_these_links;case 7:return k->left_domain_starter_links;default:abort();}
+}
+LP_API(unsigned int,lg_pp_rule_count,(Postprocessor *p,int g)) {return lp_nrules(p->knowledge,g);}
+LP_API(const char *,lg_pp_rule_string,(Postprocessor *p,int g,int i,int f)) {if(!pp_rules_materialize(p->knowledge))return NULL;pp_rule *r=&lp_rules(p->knowledge,g)[i];return f?r->msg:r->selector;}
+LP_API(const char *,lg_pp_rule_pattern,(Postprocessor *p,int g,int i,int j)) {if(!pp_rules_materialize(p->knowledge))return NULL;pp_rule *r=&lp_rules(p->knowledge,g)[i];return r->link_array?r->link_array[j]:NULL;}
+LP_API(pp_linkset *,lg_pp_rule_set,(Postprocessor *p,int g,int i)) {return pp_rules_materialize(p->knowledge)?lp_rules(p->knowledge,g)[i].link_set:NULL;}
+LP_API(int,lg_pp_rule_domain,(Postprocessor *p,int g,int i)) {return pp_rules_domain(p->knowledge,g,i);}
+LP_API(int,lg_pp_rule_used,(Postprocessor *p,int g,int i)) {return pp_rule_use_add(p->knowledge,g,i)?0:-1;}
+LP_API(pp_knowledge *,lg_pp_rule_uses_knowledge,(Postprocessor *p)) {return p->knowledge;}
+LP_API(unsigned int,lg_pp_start_count,(Postprocessor *p)) {return pp_start_count(p->knowledge);}
+LP_API(const char *,lg_pp_start_name,(Postprocessor *p,int i)) {return pp_start_name(p->knowledge,i);}
+LP_API(int,lg_pp_start_type,(Postprocessor *p,int i)) {return pp_start_type(p->knowledge,i);}
+LP_API(pp_linkset *,lg_pp_seen,(Postprocessor *p)) {return p->set_of_links_of_sentence;}
+LP_API(int,lg_pp_context,(Postprocessor *p,int f)) {return pp_context_value(p,f);}
+LP_API(void,lg_pp_pruned,(Postprocessor *p)) {p->q_pruned_rules=true;}
+LP_API(int,lg_pp_relevant,(Postprocessor *p,int kind,int i)) {return (kind?p->relevant_contains_none_rules:p->relevant_contains_one_rules)[i];}
+LP_API(void,lg_pp_relevant_set,(Postprocessor *p,int kind,int i,int n)) {(kind?p->relevant_contains_none_rules:p->relevant_contains_one_rules)[i]=n;}
+LP_API(void,lg_pp_active,(Postprocessor *p,int g,int i)) {pp_linkset_add(p->set_of_links_in_an_active_rule,lp_rules(p->knowledge,g)[i].selector);}
+LP_API(void,lg_pp_scan_add,(Postprocessor *p,Linkage l,int i)) {lg_lk_views(l);pp_linkset_add(p->set_of_links_of_sentence,l->link_array[i].link_name);}
+LP_API(Sentence,lg_pp_sentence,(Linkage l)) {return l->sent;}
+LP_API(int,lg_pp_link_end,(Linkage l,int i,int dir)) {lg_lk_views(l);return dir?l->link_array[i].rw:l->link_array[i].lw;}
+LP_API(const char *,lg_pp_link_name,(Linkage l,int i)) {lg_lk_views(l);return l->link_array[i].link_name;}
+LP_API(Connector *,lg_pp_link_connector,(Linkage l,int i,int dir)) {lg_lk_views(l);return dir?l->link_array[i].rc:l->link_array[i].lc;}
+LP_API(Disjunct *,lg_pp_disjunct,(Linkage l,int w)) {lg_lk_views(l);return l->chosen_disjuncts[w];}
+LP_API(const char *,lg_pp_word_string,(Disjunct *d)) {return d->word_string;}
+LP_API(float,lg_pp_disjunct_cost,(Disjunct *d)) {return d->is_category?d->category[0].cost:d->cost;}
+LP_API(int64_t,lg_pp_lget,(Linkage l,int f)) {switch(f){case 0:return l->num_words;case 1:return l->num_links;case 2:return l->lifo.N_violations;case 3:return l->lifo.unused_word_cost;case 4:return l->lifo.link_cost;case 5:return l->lifo.index;case 6:return l->dupe;case 7:return l->is_sent_long;default:abort();}}
+LP_API(void,lg_pp_lset,(Linkage l,int f,int v)) {switch(f){case 2:l->lifo.N_violations=v;break;case 3:l->lifo.unused_word_cost=v;break;case 4:l->lifo.link_cost=v;break;case 6:l->dupe=!!v;break;default:abort();}}
+LP_API(float,lg_pp_cost,(Linkage l)) {return l->lifo.disjunct_cost;}
+LP_API(void,lg_pp_cost_set,(Linkage l,float v)) {l->lifo.disjunct_cost=v;}
+LP_API(int64_t,lg_pp_sget,(Sentence s,int f)) {if(s->native_sentence && f<7){static const int map[]={2,4,3,1,0,6,7};return lg_so_sentence_get(s,map[f]);}switch(f){case 0:return s->num_linkages_alloced;case 1:return s->num_valid_linkages;case 2:return s->num_linkages_post_processed;case 3:return s->num_linkages_found;case 4:return s->length;case 5:return s->overflowed;case 6:return s->rand_state;case 7:return s->dict->shuffle_linkages;default:abort();}}
+LP_API(void,lg_pp_sset,(Sentence s,int f,int64_t v)) {switch(f){case 0:s->num_linkages_alloced=v;break;case 1:s->num_valid_linkages=v;break;case 2:s->num_linkages_post_processed=v;break;default:abort();}static const int map[]={2,4,3};lg_so_sentence_changed(s,map[f]);}
+LP_API(Postprocessor *,lg_pp_processor,(Sentence s)) {return s->postprocessor;}
+LP_API(Linkage,lg_pp_linkage,(Sentence s,unsigned int i)) {return &s->lnkages[i];}
+LP_API(int,lg_pp_twopass,(Parse_Options o)) {return o->twopass_length;}
+LP_API(int,lg_pp_limit,(Parse_Options o)) {return o->linkage_limit;}
+LP_API(int,lg_pp_resources,(Parse_Options o)) {return resources_exhausted(o->resources);}
+LP_API(void,lg_pp_violation,(Linkage l,Postprocessor *p,int timeout)) {l->lifo.N_violations++;if(!l->lifo.pp_violation_msg)l->lifo.pp_violation_msg=timeout?"Timeout during postprocessing":p->violation;}
+LP_API(void,lg_pp_native_violation,(Linkage l,Postprocessor *p,int timeout,int present,const char *message)) {
+ l->lifo.N_violations++;
+ if(!l->lifo.pp_violation_msg)l->lifo.pp_violation_msg=timeout?"Timeout during postprocessing":(present?string_set_add(message,p->string_set):NULL);
+}
+LP_API(void,lg_pp_free_data,(Postprocessor *p)) {post_process_clear(p);}
+LP_API(void,lg_pp_finish,(Postprocessor *p,int code,int g,int i)) {if(code==-1)p->n_global_rules_firing++;if(code==1)p->n_local_rules_firing++;p->violation=g<0?NULL:lp_rules(p->knowledge,g)[i].msg;}
+LP_API(void,lg_pp_output_begin,(Postprocessor *p,Linkage l,unsigned int nd)) {
+ PP_data *d=&p->pp_data;post_process_free_data(d);d->num_words=l->num_words;
+ if(d->wowlen<=d->num_words){d->wowlen+=d->num_words;d->word_links=realloc(d->word_links,d->wowlen*sizeof(*d->word_links));}
+ memset(d->word_links,0,d->wowlen*sizeof(*d->word_links));
+ if(d->vlength<=d->num_words){d->vlength+=d->num_words;d->visited=realloc(d->visited,d->vlength*sizeof(bool));}
+ memset(d->visited,0,d->num_words*sizeof(bool));
+ if(d->domlen<nd){d->domlen=nd+16;d->domain_array=realloc(d->domain_array,d->domlen*sizeof(Domain));}
+ if(d->domlen)memset(d->domain_array,0,d->domlen*sizeof(Domain));d->N_domains=nd;
+}
+LP_API(void,lg_pp_output_edge,(Postprocessor *p,int w,int link,int other)) {List_o_links *n=malloc(sizeof(*n));*n=(List_o_links){link,other,p->pp_data.word_links[w]};p->pp_data.word_links[w]=n;}
+LP_API(void,lg_pp_output_ignore,(Postprocessor *p,int link,int other)) {List_o_links *n=malloc(sizeof(*n));*n=(List_o_links){link,other,p->pp_data.links_to_ignore};p->pp_data.links_to_ignore=n;}
+LP_API(void,lg_pp_output_domain,(Postprocessor *p,Linkage l,int i,int start,int type)) {Domain *d=&p->pp_data.domain_array[i];d->string=l->link_array[start].link_name;d->start_link=start;d->type=type;}
+LP_API(void,lg_pp_output_member,(Postprocessor *p,int i,int link)) {Domain *d=&p->pp_data.domain_array[i];List_o_links *n=calloc(1,sizeof(*n));n->link=link;n->next=d->lol;d->lol=n;d->size++;}
+LP_API(void,lg_pp_output_parent,(Postprocessor *p,int i,int parent)) {p->pp_data.domain_array[i].parent=parent<0?NULL:&p->pp_data.domain_array[parent];}
+LP_API(void,lg_pp_output_child,(Postprocessor *p,int i,int link)) {Domain *d=&p->pp_data.domain_array[i];DTreeLeaf *n=malloc(sizeof(*n));*n=(DTreeLeaf){d,d->child,link};d->child=n;}
+LP_API(void,lg_pp_output_visited,(Postprocessor *p,int w,int value)) {p->pp_data.visited[w]=!!value;}
+LP_API(unsigned int,lg_pp_domain_count,(Postprocessor *p)) {return p->pp_data.N_domains;}
+LP_API(int,lg_pp_domain_type,(Postprocessor *p,int i)) {return (unsigned char)p->pp_data.domain_array[i].type;}
+LP_API(List_o_links *,lg_pp_domain_members,(Postprocessor *p,int i)) {return p->pp_data.domain_array[i].lol;}
+LP_API(List_o_links *,lg_pp_lol_next,(List_o_links *p)) {return p->next;}
+LP_API(unsigned int,lg_pp_lol_link,(List_o_links *p)) {return p->link;}
+LP_API(void,lg_pp_names_callbacks,(lg_pp_names_export_fn export,lg_pp_names_release_fn release)) {lisp_pp_names_export=export;lisp_pp_names_release=release;}
+LP_API(uint64_t,lg_pp_names_id,(Linkage l)) {return l->lisp_pp_names_id;}
+LP_API(void,lg_pp_names_set_id,(Linkage l,uint64_t id)) {l->lisp_pp_names_id=id;}
+LP_API(void,lg_pp_names_view_reset,(Linkage l)) {free_pp_names_view(l);}
+LP_API(unsigned int,lg_pp_names_view_records,(Linkage l)) {
+ if(!l->pp_domains)return 0;
+ unsigned int n=1;for(size_t i=0;i<l->num_links;i++)n+=!!l->pp_domains[i].domain_name;
+ return n;
+}
+/* Exercise relocation without duplicating ownership or freeing link arrays. */
+LP_API(int,lg_pp_names_test_relocate,(Linkage l)) {
+ struct Linkage_s *moved=malloc(sizeof(*moved));*moved=*l;
+ l->pp_domains=NULL;l->lisp_pp_names_id=0;
+ int n=linkage_get_link_num_domains(moved,0);
+ *l=*moved;free(moved);return n;
+}
+LP_API(int,lg_pp_names_begin,(Linkage l)) {if(l->pp_domains)return -1;l->pp_domains=calloc(l->num_links,sizeof(PP_domains));return 0;}
+LP_API(void,lg_pp_name_add,(Postprocessor *p,Linkage l,int link,int type)) {PP_domains *d=&l->pp_domains[link];d->domain_name=realloc(d->domain_name,(d->num_domains+1)*sizeof(char *));char s[2]={(char)type,0};d->domain_name[d->num_domains++]=string_set_add(s,p->string_set);}
+LP_API(void,lg_pp_linkage_free,(Sentence s,int i)) {free_linkage(&s->lnkages[i]);}
+LP_API(void,lg_pp_linkage_move,(Sentence s,unsigned int target,unsigned int source,unsigned int n)) {memmove(&s->lnkages[target],&s->lnkages[source],n*sizeof(struct Linkage_s));}
+#undef LP_API
+link_public_api(unsigned int) lg_pp_seen_population(Postprocessor *p);
+unsigned int lg_pp_seen_population(Postprocessor *p) {return pp_linkset_population(p->set_of_links_of_sentence);}
+link_public_api(void) lg_pp_scan(Postprocessor *p,Linkage l);
+void lg_pp_scan(Postprocessor *p,Linkage l) {post_process_scan_linkage(p,l);}
+link_public_api(const char *) lg_pp_connector_name(Connector *c);
+const char *lg_pp_connector_name(Connector *c) {return connector_string(c);}
+link_public_api(void) lg_pp_test_twopass(Parse_Options o,int n);
+void lg_pp_test_twopass(Parse_Options o,int n) {o->twopass_length=n;lg_so_option_changed(o,9);}
+/* qsort moves the existing storage layout; Lisp supplies the comparator. */
+link_public_api(Domain *) lg_pp_order_new(int n);
+Domain *lg_pp_order_new(int n) {return calloc(n?n:1,sizeof(Domain));}
+link_public_api(void) lg_pp_order_set(Domain *a,int i,int size);
+void lg_pp_order_set(Domain *a,int i,int size) {a[i].size=size;a[i].start_link=i;}
+link_public_api(int) lg_pp_order_size(Domain *a);
+int lg_pp_order_size(Domain *a) {return a->size;}
+link_public_api(void) lg_pp_order_sort(Domain *a,int n,int (*fn)(const void *,const void *));
+void lg_pp_order_sort(Domain *a,int n,int (*fn)(const void *,const void *)) {lg_qsort(a,n,sizeof(Domain),fn);}
+link_public_api(int) lg_pp_order_index(Domain *a,int i);
+int lg_pp_order_index(Domain *a,int i) {return a[i].start_link;}
+link_public_api(void) lg_pp_order_free(Domain *a);
+void lg_pp_order_free(Domain *a) {free(a);}
+
+/* Small independent graphs exercise all four domain traversals and rule
+ * families even when a corpus has no examples of a particular rule. */
+typedef struct {
+ pp_knowledge knowledge;
+ struct Sentence_s sentence;
+ struct Linkage_s linkage;
+ Postprocessor *pp;
+ pp_linkset *sets[8];
+ StartingLinkAndDomain starts[2];
+ pp_rule rules[4][2];
+ const char *patterns[2];
+ Link links[8];
+} PP_fixture;
+link_public_api(PP_fixture *) lg_pp_fixture_new(int mode,int rule,int variant);
+PP_fixture *lg_pp_fixture_new(int mode,int rule,int variant) {
+ PP_fixture *f=calloc(1,sizeof(*f));pp_knowledge *k=&f->knowledge;
+ for(int i=0;i<8;i++)f->sets[i]=pp_linkset_open(8);
+ k->domain_starter_links=f->sets[0];k->urfl_domain_starter_links=f->sets[1];
+ k->urfl_only_domain_starter_links=f->sets[2];k->domain_contains_links=f->sets[3];
+ k->must_form_a_cycle_links=f->sets[4];k->restricted_links=f->sets[5];
+ k->ignore_these_links=f->sets[6];k->left_domain_starter_links=f->sets[7];
+ pp_linkset_add(f->sets[mode==3?7:mode],"S");
+ if(variant&1)pp_linkset_add(f->sets[3],"S");
+ if(variant&2)pp_linkset_add(f->sets[5],"B");
+ if(variant&4)pp_linkset_add(f->sets[6],"I");
+ f->starts[0]=(StartingLinkAndDomain){"S",'s'};f->starts[1].domain=-1;
+ k->starting_link_lookup_table=f->starts;k->nStartingLinks=1;
+ k->contains_one_rules=f->rules[0];k->contains_none_rules=f->rules[1];
+ k->form_a_cycle_rules=f->rules[2];k->bounded_rules=f->rules[3];
+ if(rule>=0) {
+  int g=rule<=1?0:rule-1;pp_rule *r=&f->rules[g][0];
+  r->selector="A";r->msg="fixture rule rejected";r->domain='s';
+  const char *pattern=rule==0?"MISSING":rule==1?"C":rule==2?"B":"I";
+  r->link_set=pp_linkset_open(8);pp_linkset_add(r->link_set,pattern);
+  f->patterns[0]=pattern;r->link_array=f->patterns;
+  if(g==0)k->n_contains_one_rules=1;if(g==1)k->n_contains_none_rules=1;
+  if(g==2)k->n_form_a_cycle_rules=1;if(g==3)k->n_bounded_rules=1;
+ }
+ const char *names[]={"S","A","B","C","T","X","I","U"};
+ int left[]={2,3,1,0,2,4,0,3},right[]={4,4,3,1,3,5,5,5};
+ for(int i=0;i<8;i++){f->links[i].lw=left[i];f->links[i].rw=right[i];f->links[i].link_name=names[i];}
+ /* Include accepted and rejected cases for every local rule family. */
+ if((variant&8) && rule==2)f->links[2].link_name="Z";
+ if((variant&8) && rule==3){f->links[3].lw=1;f->links[3].rw=3;}
+ if((variant&8) && rule==4){f->links[2].lw=2;f->links[3].lw=2;f->links[3].rw=3;f->links[6].lw=2;}
+ f->linkage.sent=&f->sentence;f->linkage.num_words=6;f->linkage.num_links=(variant&8)?8:7;f->linkage.link_array=f->links;
+ pp_rule_uses_init(k);f->pp=post_process_new(k);return f;
+}
+link_public_api(Linkage) lg_pp_fixture_linkage(PP_fixture *f);
+Linkage lg_pp_fixture_linkage(PP_fixture *f) {return &f->linkage;}
+link_public_api(Postprocessor *) lg_pp_fixture_processor(PP_fixture *f);
+Postprocessor *lg_pp_fixture_processor(PP_fixture *f) {return f->pp;}
+link_public_api(int) lg_pp_fixture_run(PP_fixture *f,int twopass);
+int lg_pp_fixture_run(PP_fixture *f,int twopass) {
+ if(twopass)post_process_scan_linkage(f->pp,&f->linkage);
+ do_post_process(f->pp,&f->linkage,!!twopass);
+ if(f->sentence.lisp_post_process_error)return -1;
+ linkage_set_domain_names(f->pp,&f->linkage);
+ int rejected=pp_context_value(f->pp,3);
+ if(rejected<0)f->sentence.lisp_post_process_error=true;
+ return f->sentence.lisp_post_process_error?-1:(rejected?1:0);
+}
+link_public_api(void) lg_pp_fixture_free(PP_fixture *f);
+void lg_pp_fixture_free(PP_fixture *f) {
+ linkage_free_pp_domains(&f->linkage);post_process_free(f->pp);pp_rule_uses_release(&f->knowledge);
+ for(int i=0;i<8;i++)pp_linkset_close(f->sets[i]);
+ for(int g=0;g<4;g++)if(f->rules[g][0].link_set)pp_linkset_close(f->rules[g][0].link_set);
+ free(f);
+}

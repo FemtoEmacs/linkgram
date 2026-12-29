@@ -22,6 +22,7 @@ typedef struct count_context_s count_context_t;
 Count_bin *table_lookup(count_context_t *, int, int,
                         const Connector *, const Connector *,
                         unsigned int, size_t *);
+int lg_count_test_mode(void);
 int do_parse(Sentence, fast_matcher_t*, count_context_t*, Parse_Options);
 bool no_count(count_context_t *, int, Connector *, unsigned int, unsigned int);
 match_list_cache *get_cached_match_list(count_context_t *, int, int, Connector *);

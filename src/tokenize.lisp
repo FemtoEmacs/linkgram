@@ -77,6 +77,12 @@
 (defsap %tok-afclass-string "lg_tok_afclass_string" utf8 (s :sap) (cn sb-alien:int) (i sb-alien:int))
 (defsap %tok-afclass-match "lg_tok_afclass_match" sb-alien:int
   (s :sap) (cn sb-alien:int) (rnum sb-alien:int) (w utf8) (start (* sb-alien:int)) (end (* sb-alien:int)))
+;; L-2.15i: the chains of patterns, kept in Lisp (below, "Patterns")
+(defsap %tok-regex-root "lg_tok_regex_root" sb-sys:system-area-pointer (s :sap))
+(defsap %tok-afclass-regex "lg_tok_afclass_regex" sb-sys:system-area-pointer
+  (s :sap) (cn sb-alien:int) (rnum sb-alien:int))
+(defsap %rx-node "lg_rx_node" sb-sys:system-area-pointer
+  (rn :sap) (fields :sap) (name :sap))
 (defsap %tok-anysplit "lg_tok_anysplit" sb-alien:int (s :sap) (w :sap))
 (defsap %tok-issue "lg_tok_issue" sb-sys:system-area-pointer
   (s :sap) (unsplit :sap) (label utf8)
@@ -158,20 +164,53 @@
 ;;; Small helpers of tokenize.c
 
 (declaim (ftype (function (string) boolean) dict-has-word-p word-is-known-p))
-(defun dict-has-word-p (w) (/= 0 (%tok-dict-has-word *sent* w)))
-(defun word-is-known-p (w) (/= 0 (%tok-word-is-known *sent* w)))
+;; L-2.14x: on the Lisp word index (src/word-index.lisp), as C's
+;; dict_has_word() and dictionary_word_is_known().
+(declaim (ftype (function (string) boolean) wi-has-word))
+(defun dict-has-word-p (w) (wi-has-word w))
+(defun word-is-known-p (w)
+  (or (wi-has-word w)
+      (let ((name (match-regex w))) (and name (wi-has-word name)))))
+
+(defstruct tok-cache
+  "What the tokenizer reads from C about a dictionary (L-2.15f), kept with
+its Lisp affix data (src/token-data.lisp): the affix classes as C's view
+of them gives them, for one REVISION of the view; the locale's character
+classes (white space, upper case, lower case), as C gives them."
+  (afclasses nil :type (or null simple-vector)) (revision -1 :type fixnum)
+  ;; L-2.15i: the chains of patterns read (RX-CHAIN), for the same revision
+  (chains nil :type (or null simple-vector))
+  (space (make-hash-table :test 'eql) :type hash-table)
+  (upper (make-hash-table :test 'eql) :type hash-table)
+  (lower (make-hash-table :test 'eql) :type hash-table))
+(declaim (type (or null tok-cache) *char-classes*))
+(defvar *char-classes* nil
+  "The TOK-CACHE of the sentence's dictionary (L-2.15f), or NIL.")
+(declaim (ftype (function (fixnum fixnum) fixnum) char-class))
+(defun char-class (kind code)
+  "The locale's class of the character CODE: KIND 0 white space (1 or 0),
+1 upper case (1 or 0), 2 its lower case; from C, once for each dictionary."
+  (flet ((ask () (ecase kind
+                   (0 (%tok-is-space (tok-dict-sent) code)) (1 (%tok-is-upper (tok-dict-sent) code)) (2 (%tok-to-lower (tok-dict-sent) code)))))
+    (if *char-classes*
+        (let ((table (ecase kind
+                       (0 (tok-cache-space *char-classes*))
+                       (1 (tok-cache-upper *char-classes*))
+                       (2 (tok-cache-lower *char-classes*)))))
+          (or (gethash code table) (setf (gethash code table) (ask))))
+        (ask))))
 
 (declaim (ftype (function (string) boolean) utf8-upper-p))
 (defun utf8-upper-p (s)
   "is_utf8_upper(): is the first character upper case (the locale's)?"
-  (and (plusp (length s)) (/= 0 (%tok-is-upper *sent* (char-code (char s 0))))))
+  (and (plusp (length s)) (/= 0 (char-class 1 (char-code (char s 0))))))
 
 (declaim (ftype (function (string) simple-string) downcase-first))
 (defun downcase-first (s)
   "downcase_utf8_str(): S with its first character in lower case."
   (let ((out (copy-seq (coerce s 'simple-string))))
     (when (plusp (length out))
-      (setf (char out 0) (code-char (%tok-to-lower *sent* (char-code (char out 0))))))
+      (setf (char out 0) (code-char (char-class 2 (char-code (char out 0))))))
     out))
 
 (declaim (ftype (function (string) fixnum) bare-length))
@@ -179,23 +218,152 @@
   "strcspn(affix, subscript mark): the affix without its subscript."
   (or (position +subscript-mark+ affix) (length affix)))
 
+(declaim (type (or null simple-vector) *afclasses*))
+(defvar *afclasses* nil
+  "The affix classes read for the sentence being split (TOKENIZE binds it):
+each read from C once a sentence, not once a word (L-2.14o); L-2.15f: once
+for each revision of C's view of the dictionary's affix data (the
+dictionary's TD-DICTIONARY), when it has one.")
+
+;; L-2.17d (src/word-patterns.lisp): NIL when the data is C's
+(declaim (ftype (function (sb-sys:system-area-pointer fixnum) list) ap-class)
+         (ftype (function (sb-sys:system-area-pointer fixnum fixnum) (or null simple-vector)) ap-class-chain)
+         (ftype (function (sb-sys:system-area-pointer) (or null simple-vector)) ap-dictionary-chain)
+         (ftype (function (sb-sys:system-area-pointer simple-string) (unsigned-byte 64)) ap-name-address)
+         (ftype (function (sb-sys:system-area-pointer) fixnum) ap-infix ap-pre-suf)
+         (ftype (function (sb-sys:system-area-pointer sb-sys:system-area-pointer) fixnum) ap-regex-morphology))
 (declaim (ftype (function (fixnum) list) afclass))
 (defun afclass (cn)
-  "The affix class CN: (strings length nregexes)."
-  (let ((n (%tok-afclass-length *sent* cn)))
-    (list (coerce (loop for i below n collect (coerce (%tok-afclass-string *sent* cn i) 'simple-string))
-                  'simple-vector)
-          n
-          (%tok-afclass-nregexes *sent* cn))))
+  "The affix class CN: (strings length nregexes).  The list is shared: read only."
+  (declare (type fixnum cn))
+  (flet ((read-class ()
+           ;; L-2.17d: Lisp's own data, when it read the affix file
+           (let ((native (ap-class (tok-dict-sent) cn)))
+             (when native (return-from read-class native)))
+           (let ((n (%tok-afclass-length (tok-dict-sent) cn)))
+             (declare (type fixnum n))
+             (let ((strings (make-array n)))
+               (dotimes (i n) (setf (svref strings i) (coerce (%tok-afclass-string (tok-dict-sent) cn i) 'simple-string)))
+               (list strings n (%tok-afclass-nregexes (tok-dict-sent) cn))))))
+    (if (and *afclasses* (< -1 cn (length *afclasses*)))
+        (or (svref *afclasses* cn) (setf (svref *afclasses* cn) (read-class)))
+        (read-class))))
+
+(declaim (ftype (function (sb-sys:system-area-pointer) simple-string) c-string))
+(defun c-string (p) (coerce (sb-alien::c-string-to-string p :utf-8 'character) 'simple-string))
+
+;;; Patterns (L-2.15i)
+;;;
+;;; C's match_regex() and matchspan_regex() walk a chain of Regex_nodes and
+;;; match each node's pattern; since L-2.14 the matching itself was Lisp's
+;;; (src/lg.lisp, LG-REGEX-MATCH), called back from C with the word in
+;;; UTF-8.  Now the tokenizer reads each chain from C once for each
+;;; revision of the dictionary's data and walks it in Lisp, with the
+;;; scanners C had Lisp compile: no crossing for each word.  A chain with a
+;;; node C matches itself (*LISP-REGEX* NIL, the oracle's POSIX regex) is
+;;; still matched by C, as is every chain when *LISP-PATTERN-CHAINS* (src/lg.lisp)
+;;; is NIL.
+
+(defstruct (rx-node (:constructor make-rx-node (scanner negative group name address)))
+  "A Regex_node: its compiled pattern, whether negated, its capture group,
+its name, and the address of C's string of the name (the dictionary's,
+for the word's regex name; kept as an integer, not as a pointer; 0 for a
+pattern read in Lisp, until a word of C's needs it)."
+  (scanner #'identity :type function :read-only t)
+  (negative nil :type boolean :read-only t)
+  (group -1 :type fixnum :read-only t)
+  (name "" :type simple-string :read-only t)
+  (address 0 :type (unsigned-byte 64)))
+
+(declaim (type (or null simple-vector) *rx-chains*))
+(defvar *rx-chains* nil
+  "The chains read for the sentence being split (TOKENIZE binds it): 32
+for each affix class (a vector of its patterns' chains), then the
+dictionary's own; kept in the dictionary's TOK-CACHE when it has one.")
+
+(defconstant +rx-root+ 32 "The index of the dictionary's chain in *RX-CHAINS*.")
+
+(declaim (ftype (function (sb-sys:system-area-pointer) (or (eql :c) simple-vector)) rx-chain))
+(defun rx-chain (first)
+  "The chain from the Regex_node FIRST, as a vector of RX-NODEs; :C when
+one of its nodes is matched by C (or not compiled)."
+  (let ((nodes '()) (lisp t))
+    (sb-alien:with-alien ((fields (array sb-alien:int 3)) (name sb-sys:system-area-pointer))
+      (loop with rn = first
+            until (zerop (sb-sys:sap-int rn))
+            do (setf rn (%rx-node rn (sb-alien:alien-sap fields) (sb-alien:alien-sap (sb-alien:addr name))))
+               (let ((n (sb-alien:deref fields 0)))
+                 (if (or (< n 0) (>= n (fill-pointer *patterns*)) (null (aref *patterns* n)))
+                     (setf lisp nil)
+                     (push (make-rx-node (aref *patterns* n) (/= 0 (sb-alien:deref fields 1))
+                                         (sb-alien:deref fields 2) (c-string name) (sb-sys:sap-int name))
+                           nodes)))))
+    (if lisp (coerce (nreverse nodes) 'simple-vector) :c)))
+
+(declaim (ftype (function () (or (eql :c) simple-vector)) rx-dictionary-chain)
+         (ftype (function (fixnum fixnum) (or (eql :c) simple-vector)) rx-class-chain))
+(defun rx-dictionary-chain ()
+  "The dictionary's chain of patterns (its regex file)."
+  (if (and *lisp-pattern-chains* *rx-chains*)
+      (or (svref *rx-chains* +rx-root+)
+          (setf (svref *rx-chains* +rx-root+)
+                (or (ap-dictionary-chain (tok-dict-sent)) (rx-chain (%tok-regex-root (tok-dict-sent))))))
+      :c))
+(defun rx-class-chain (cn rnum)
+  "The chain of the affix class CN's pattern RNUM."
+  (if (and *lisp-pattern-chains* *rx-chains* (< -1 cn +rx-root+))
+      (let ((class (or (svref *rx-chains* cn)
+                       (setf (svref *rx-chains* cn)
+                             (make-array (the fixnum (third (afclass cn))) :initial-element nil)))))
+        (declare (type simple-vector class))
+        (or (svref class rnum)
+            (setf (svref class rnum)
+                  (or (ap-class-chain (tok-dict-sent) cn rnum) (rx-chain (%tok-afclass-regex (tok-dict-sent) cn rnum))))))
+      :c))
+
+(declaim (ftype (function (simple-vector simple-string fixnum) (values (or null rx-node) fixnum fixnum)) rx-match))
+(defun rx-match (chain word group)
+  "match_regex() (GROUP < 0) or matchspan_regex() on the CHAIN: the node
+matched, and the span of its capture group (characters).  A negated node
+that matches skips the nodes of the same name after it."
+  (declare (type simple-vector chain) (type simple-string word) (type fixnum group))
+  (let ((i 0) (n (length chain)))
+    (declare (type fixnum i n))
+    (loop while (< i n)
+          do (let ((rn (svref chain i)))
+               (declare (type rx-node rn))
+               (incf *regex-matches*)
+               (multiple-value-bind (start end starts ends) (cl-ppcre:scan (rx-node-scanner rn) word)
+                 (when start
+                   (unless (rx-node-negative rn)
+                     (when (< group 0) (return-from rx-match (values rn 0 0)))
+                     (let ((g (rx-node-group rn)))
+                       (declare (type fixnum g))
+                       (multiple-value-bind (a b)
+                           (cond ((= g 0) (values start end))
+                                 ((and (< 0 g 10) starts (<= g (length starts)) (aref starts (1- g)))
+                                  (values (aref starts (1- g)) (aref ends (1- g))))
+                                 (t (values nil nil)))
+                         ;; C: a capture group not matched is no match at all
+                         (return-from rx-match (if a (values rn a b) (values nil 0 0))))))
+                   (loop while (and (< (1+ i) n)
+                                    (string= (rx-node-name rn) (rx-node-name (svref chain (1+ i)))))
+                         do (incf i))))
+               (incf i)))
+    (values nil 0 0)))
 
 (declaim (ftype (function (fixnum fixnum string) (values boolean fixnum fixnum)) afclass-match))
 (defun afclass-match (cn rnum w)
   "matchspan_regex() with pattern RNUM of class CN on W: match, start, end
 (characters)."
-  (sb-alien:with-alien ((start sb-alien:int 0) (end sb-alien:int 0))
-    (if (/= 0 (%tok-afclass-match *sent* cn rnum w (sb-alien:addr start) (sb-alien:addr end)))
-        (values t (byte->char w start) (byte->char w end))
-        (values nil 0 0))))
+  (let ((chain (rx-class-chain cn rnum)))
+    (if (eq chain :c)
+        (sb-alien:with-alien ((start sb-alien:int 0) (end sb-alien:int 0))
+          (if (/= 0 (%tok-afclass-match (tok-dict-sent) cn rnum w (sb-alien:addr start) (sb-alien:addr end)))
+              (values t (byte->char w start) (byte->char w end))
+              (values nil 0 0)))
+        (multiple-value-bind (rn start end) (rx-match chain (coerce w 'simple-string) 0)
+          (if rn (values t start end) (values nil 0 0))))))
 
 (declaim (ftype (function (string) boolean) contraction-word-p))
 (defun contraction-word-p (s)
@@ -204,31 +372,47 @@
        (or (search "'" s) (search "’" s))
        t))
 
-(declaim (ftype (function (string) (or null sb-sys:system-area-pointer)) match-regex))
+(declaim (ftype (function (string) (values (or null simple-string) (or null sb-sys:system-area-pointer))) match-regex))
 (defun match-regex (w)
-  (let ((p (%tok-match-regex *sent* w)))
-    (if (null-sap p) nil p)))
+  "match_regex() with the dictionary's patterns on W: the name of the one
+that matches, and C's string of it (NIL while the words are records); or
+NIL."
+  (let ((chain (rx-dictionary-chain)))
+    (if (eq chain :c)
+        (let ((p (%tok-match-regex (tok-dict-sent) w)))
+          (if (null-sap p) (values nil nil) (values (c-string p) p)))
+        (let ((rn (rx-match chain (coerce w 'simple-string) -1)))
+          (cond ((null rn) (values nil nil))
+                (*tg* (values (rx-node-name rn) nil))
+                (t (when (zerop (rx-node-address rn))
+                     (setf (rx-node-address rn) (ap-name-address (tok-dict-sent) (rx-node-name rn))))
+                   (values (rx-node-name rn) (sb-sys:int-sap (rx-node-address rn)))))))))
 
-(declaim (ftype (function (sb-sys:system-area-pointer) simple-string) c-string))
-(defun c-string (p) (coerce (sb-alien::c-string-to-string p :utf-8 'character) 'simple-string))
 
-(declaim (ftype (function (string sb-sys:system-area-pointer) boolean) regex-guess))
+(declaim (ftype (function (string t) boolean) regex-guess))
 (defun regex-guess (word gword)
   "regex_guess()."
-  (let ((name (match-regex word)))
-    (when (and name (dict-has-word-p (c-string name)))
-      (%tok-add-status gword +ws-regex+)
-      (%tok-set-regex-name gword name)
+  (multiple-value-bind (name p) (match-regex word)
+    (when (and name (dict-has-word-p name))
+      (tok-add-status gword +ws-regex+)
+      (tok-set-regex-name gword (if (td-word-p gword) name p))
       t)))
 
+;; L-2.15c: word_contains() on the dictionary's Lisp records
+;; (src/word-index.lisp), or C's when C looks words up in its tree.
+(declaim (ftype (function (string string) (member -1 0 1)) wi-word-contains)
+         (ftype (function (string string) fixnum) word-contains))
+(defun word-contains (word macro)
+  (let ((answer (wi-word-contains word macro)))
+    (if (minusp answer) (%tok-word-contains (tok-dict-sent) word macro) answer)))
 (declaim (ftype (function (string) boolean) entity-p common-entity-p))
 (defun entity-p (s)
   "is_entity()."
-  (or (= 1 (%tok-word-contains *sent* s "<marker-entity>"))
+  (or (= 1 (word-contains s "<marker-entity>"))
       (let ((name (match-regex s)))
-        (and name (/= 0 (%tok-word-contains *sent* (c-string name) "<marker-entity>"))))))
+        (and name (/= 0 (word-contains name "<marker-entity>"))))))
 (defun common-entity-p (s)
-  (= 1 (%tok-word-contains *sent* s "<marker-common-entity>")))
+  (= 1 (word-contains s "<marker-common-entity>")))
 
 (declaim (ftype (function (list) sb-sys:system-area-pointer) string-array))
 (defun string-array (strings)
@@ -246,10 +430,15 @@
     (dotimes (i n) (sb-alien:free-alien (sb-alien:sap-alien (sb-alien:deref a i) (* sb-alien:char))))
     (sb-alien:free-alien a)))
 
-(declaim (ftype (function (sb-sys:system-area-pointer string list list list) sb-sys:system-area-pointer) issue))
+(declaim (ftype (function (t string list list list) t) issue))
 (defun issue (unsplit label prefixes stems suffixes)
   "issue_word_alternative(): the alternative PREFIXES STEMS SUFFIXES of the
-word UNSPLIT (a Gword); its first word, or a null pointer."
+word UNSPLIT; its first word, or no word.  L-2.15f: for records, made
+here (WG-ISSUE); for C's Gwords, through C (which calls WG-ISSUE back)."
+  (when *tg*
+    (return-from issue
+      (handler-case (wg-issue unsplit label prefixes stems suffixes)
+        (error (e) (tokenizer-error *sent* e) (error "Wordgraph callback failed")))))
   (let ((p (string-array prefixes)) (s (string-array stems)) (x (string-array suffixes)))
     (unwind-protect
          (let ((result (%tok-issue *sent* unsplit label (length prefixes) p (length stems) s (length suffixes) x)))
@@ -355,7 +544,7 @@ something was stripped, the new end and the new count."
           (return-from strip-right (values nil wend n)))
         (values (> nrs 0) temp (+ n nrs))))))
 
-(declaim (ftype (function (sb-sys:system-area-pointer string simple-array fixnum string) t) issue-r-stripped))
+(declaim (ftype (function (t string simple-array fixnum string) t) issue-r-stripped))
 (defun issue-r-stripped (unsplit w r-stripped n label)
   "issue_r_stripped(): the alternative W followed by the stripped tokens
 (the last stripped first), and the subscripted alternatives of each."
@@ -368,8 +557,8 @@ something was stripped, the new end and the new count."
       (let ((position (- n i 1)))
         (when (> ntokens n) (incf position))
         (let ((add-alt (wg-ordinal *sent* alt position)))
-          (when (null-sap add-alt) (return-from issue-r-stripped nil))
-          (%tok-set-step add-alt +ts-done+)
+          (when (gnull-p add-alt) (return-from issue-r-stripped nil))
+          (tok-set-step add-alt +ts-done+)
           ;; a subscripted alternative is not a substring of its word: its
           ;; label starts with ~ (REPLACEMENT_MARK) for the positions' sake
           (let ((replabel (let ((l (copy-seq label)))
@@ -432,7 +621,7 @@ not at its start or end: found, start, end."
 
 ;;; Affixes: suffix_split(), mprefix_split(), morpheme_split()
 
-(declaim (ftype (function ((or null sb-sys:system-area-pointer) (or null string) string (or null string)) boolean)
+(declaim (ftype (function (t (or null string) string (or null string)) boolean)
                 add-alternative-with-subscr))
 (defun add-alternative-with-subscr (unsplit prefix word suffix)
   "add_alternative_with_subscr()."
@@ -453,7 +642,7 @@ not at its start or end: found, start, end."
                   (issue unsplit "AWS" (if prefix (list prefix) '()) (list w) (list suffix)))))))
       in-dict)))
 
-(declaim (ftype (function ((or null sb-sys:system-area-pointer) string) boolean) suffix-split))
+(declaim (ftype (function (t string) boolean) suffix-split))
 (defun suffix-split (unsplit w)
   "suffix_split(): W split into a stem and a suffix, or a prefix and the rest."
   (unless (flag 4) (return-from suffix-split nil))
@@ -489,7 +678,7 @@ not at its start or end: found, start, end."
                                    (setf can-split t)))))))))))
         can-split))))
 
-(declaim (ftype (function ((or null sb-sys:system-area-pointer) simple-string) boolean) mprefix-split))
+(declaim (ftype (function (t simple-string) boolean) mprefix-split))
 (defun mprefix-split (unsplit word)
   "mprefix_split(): the Hebrew prefixes (MPRE) of WORD."
   (unless (flag 4) (return-from mprefix-split nil))
@@ -544,58 +733,57 @@ not at its start or end: found, start, end."
 (declaim (ftype (function (fixnum string) boolean) in-afdict-class-p))
 (defun in-afdict-class-p (cn s)
   "in_afdict_class(): is S's first character one of class CN's?"
-  (and (/= 0 (%tok-afclass-length *sent* cn))
-       (let ((chars (%tok-afclass-string *sent* cn 0)))
+  (and (/= 0 (the fixnum (second (afclass cn))))
+       (let ((chars (svref (first (afclass cn)) 0)))
          (if (zerop (length s)) t (and (find (char s 0) chars) t)))))
 
-(declaim (ftype (function (sb-sys:system-area-pointer) boolean) capitalizable-p))
+(declaim (ftype (function (t) boolean) capitalizable-p))
 (defun capitalizable-p (word)
   "is_capitalizable(): may WORD be capitalized by convention (after the
 start of the sentence, a colon, a period, a bullet, a quote ...)?"
   (when (flag 16) (return-from capitalizable-p nil))
-  (let* ((prev (%tok-prev0 word)) (mt (%tok-morpheme-type prev)))
+  (let* ((prev (tok-prev0 word)) (mt (tok-morpheme-type prev)))
     (when (or (= mt +mt-wall+) (= mt +mt-infrastructure+)) (return-from capitalizable-p t))
-    (let ((p (%tok-subword prev)))
+    (let ((p (tok-subword prev)))
       (or (and (member p '(":" "." "..." "…" "?" "!" "？" "！") :test #'string=) t)
           (in-afdict-class-p +afdict-bullets+ p)
           (in-afdict-class-p +afdict-quotes+ p)))))
 
-(declaim (ftype (function ((or null sb-sys:system-area-pointer) simple-string) boolean) morpheme-split))
+(declaim (ftype (function (t simple-string) boolean) morpheme-split))
 (defun morpheme-split (unsplit word)
   "morpheme_split()."
-  (if (and (flag 4) (< 0 (%tok-afclass-length *sent* +afdict-mpre+)))
+  (if (and (flag 4) (< 0 (the fixnum (second (afclass +afdict-mpre+)))))
       (mprefix-split unsplit word)
       (let ((can-split (suffix-split unsplit word)))
         (when (and unsplit (utf8-upper-p word) (capitalizable-p unsplit)
-                   (not (logtest (%tok-status unsplit) (logior +ws-spell+ +ws-runon+))))
+                   (not (logtest (tok-status unsplit) (logior +ws-spell+ +ws-runon+))))
           (when (suffix-split unsplit (downcase-first word)) (setf can-split t)))
         can-split)))
 
-(declaim (ftype (function (boolean sb-sys:system-area-pointer string) t) issue-dictcap))
+(declaim (ftype (function (boolean t string) t) issue-dictcap))
 (defun issue-dictcap (is-cap unsplit word)
   "issue_dictcap()."
   (let ((altp (issue unsplit "~dictcap" '() (list (if is-cap "<1stCAP>" "<nonCAP>") word) '())))
-    (when (null-sap altp)
+    (when (gnull-p altp)
       (%dict-message (format nil "Warning: Word ~A: Internal error: Issuing ~A failed~%"
                              word (if is-cap "<1stCAP>" "<nonCAP>")))
       (return-from issue-dictcap nil))
-    (%tok-add-status altp +ws-indict+)
-    (%tok-set-morpheme-type altp +mt-feature+)
-    (%tok-set-step altp +ts-done+)
-    (let ((name (%tok-regex-name unsplit)))
-      (if (and is-cap (not (null-sap name)))
-          (let ((next (%tok-next0 altp)))
-            (%tok-add-status next +ws-regex+)
-            (%tok-set-regex-name next name))
-          (%tok-add-status altp +ws-firstupper+)))))
+    (tok-add-status altp +ws-indict+)
+    (tok-set-morpheme-type altp +mt-feature+)
+    (tok-set-step altp +ts-done+)
+    (if (and is-cap (tok-regex-text unsplit))
+        (let ((next (tok-next0 altp)))
+          (tok-add-status next +ws-regex+)
+          (tok-set-regex-name next (tok-regex-name unsplit)))
+        (tok-add-status altp +ws-firstupper+))))
 
 ;;; separate_word()
 
-(declaim (ftype (function (sb-sys:system-area-pointer) t) separate-word))
+(declaim (ftype (function (t) t) separate-word))
 (defun separate-word (unsplit)
   "separate_word(): the word UNSPLIT split in every possible way, each an
 alternative of it in the Wordgraph."
-  (let* ((word (coerce (%tok-subword unsplit) 'simple-string))
+  (let* ((word (tok-subword unsplit))
          (word-is-known nil) (word-can-split nil) (word-can-lrmsplit nil)
          (lc-word-is-in-dict nil) (downcase "")
          (x-stripped (make-array +max-strip+ :initial-element nil))
@@ -603,15 +791,15 @@ alternative of it in the Wordgraph."
     (declare (type fixnum n-stripped))
     (when (dict-has-word-p word)
       (issue unsplit "W" '() (list word) '())
-      (%tok-add-status unsplit +ws-indict+)
+      (tok-add-status unsplit +ws-indict+)
       (setf word-is-known t)
       (when (and (flag 32) (/= 0 (%tok-is-macro word)))
-        (%tok-set-step unsplit +ts-done+)))
+        (tok-set-step unsplit +ts-done+)))
 
-    (unless (or (logtest (%tok-status unsplit) (logior +ws-spell+ +ws-runon+))
-                (= (%tok-step unsplit) +ts-done+))
-      (when (= (%tok-morpheme-type unsplit) +mt-contr+)
-        (unless word-is-known (%tok-contraction-warning *sent* word))
+    (unless (or (logtest (tok-status unsplit) (logior +ws-spell+ +ws-runon+))
+                (= (tok-step unsplit) +ts-done+))
+      (when (= (tok-morpheme-type unsplit) +mt-contr+)
+        (unless word-is-known (%tok-contraction-warning (tok-dict-sent) word))
         (return-from separate-word nil))
 
       ;; left punctuation
@@ -687,15 +875,15 @@ alternative of it in the Wordgraph."
                     lc-word-is-in-dict (dict-has-word-p downcase))
               (when lc-word-is-in-dict
                 (let ((lc (issue unsplit "LC" '() (list downcase) '())))
-                  (when (null-sap lc)
+                  (when (gnull-p lc)
                     (%dict-message (format nil "Warning: Word ~A: Internal error: Issuing lc failed~%" downcase))
                     (return-from separate-word nil))
-                  (%tok-add-status lc +ws-firstupper+))))
+                  (tok-add-status lc +ws-firstupper+))))
             (when (and (not word-can-split) (not word-is-known)
                        (or (not capitalizable)
                            (and lc-word-is-in-dict
                                 (or (common-entity-p downcase) (entity-p word)))))
-              (unless (null-sap (%tok-regex-name unsplit))
+              (when (tok-regex-text unsplit)
                 (issue unsplit "REuc" '() (list word) '())
                 (setf word-is-known t)))
             (when lc-word-is-in-dict (setf word-is-known t)))
@@ -703,10 +891,10 @@ alternative of it in the Wordgraph."
             (unless (and (dict-has-word-p "<1stCAP>") (dict-has-word-p "<nonCAP>"))
               (%dict-message (format nil "Error: Missing <1stCAP>/<nonCAP>in the dict~%"))
               (return-from separate-word nil))
-            (let ((name (%tok-regex-name unsplit)))
-              (when (and (not (logtest (%tok-status unsplit) +ws-indict+))
-                         (not (null-sap name))
-                         (search "CAPITALIZED" (c-string name)))
+            (let ((name (tok-regex-text unsplit)))
+              (when (and (not (logtest (tok-status unsplit) +ws-indict+))
+                         name
+                         (search "CAPITALIZED" name))
                 (issue-dictcap t unsplit word)))
             (setf downcase (downcase-first word))
             (when (word-is-known-p downcase)
@@ -716,7 +904,7 @@ alternative of it in the Wordgraph."
     ;; a pattern's guess for a word the dictionary lacks
     (unless (or word-is-known lc-word-is-in-dict
                 (and word-can-split (not (contraction-word-p word))))
-      (unless (null-sap (%tok-regex-name unsplit))
+      (when (tok-regex-text unsplit)
         (issue unsplit "RE" '() (list word) '())))
     nil))
 
@@ -725,18 +913,47 @@ alternative of it in the Wordgraph."
 (declaim (type fixnum *sentences-tokenized*))
 (defvar *sentences-tokenized* 0 "How many sentences the Lisp tokenizer split.")
 
+(defvar *tg-callbacks* nil
+  "Whether C calls Lisp back for the alternatives, the flattening and the
+lookup (INSTALL-LISP-WORDGRAPH): the phases that make the records.")
+(declaim (ftype (function (sb-sys:system-area-pointer simple-string) boolean) tg-mode-p))
+(defun tg-mode-p (sent text)
+  "Whether the words of SENT (its TEXT) are made as Lisp records (L-2.15f):
+the switch is on, the graph, the flattening and the lookup are Lisp's, the
+records will be imported with Lisp expressions, and the dictionary neither
+splits words at random (anysplit, which C does on its Gwords: flag 8) nor
+generates (its categories are C's expressions: flag 32)."
+  (declare (ignore text))
+  (and *lisp-token-records* *tg-callbacks*
+       (not (flag 8)) (not (flag 32))
+       (funcall 'se-mode-p sent)
+       t))
+
 (declaim (ftype (function (sb-sys:system-area-pointer) fixnum) tokenize))
 (defun tokenize (sent)
   "separate_sentence(): 1 when the sentence has words, 0 when not, -1 to
 leave it to C (it is not valid UTF-8)."
+  (remhash (sb-sys:sap-int sent) *tg-pending*)
   (let* ((*sent* sent)
-         (text (read-utf8 (%tok-orig sent))))
+         (*char-classes* (funcall 'tok-dictionary-cache sent))
+         (*afclasses* (if *char-classes* (tok-cache-afclasses *char-classes*)
+                          (make-array 32 :initial-element nil)))
+         (*rx-chains* (if *char-classes* (tok-cache-chains *char-classes*)
+                          (make-array (1+ +rx-root+) :initial-element nil)))
+         ;; L-2.16a: a sentence with no C sentence has its text and facts
+         (text (if *ls* (ls-text *ls*) (read-utf8 (%tok-orig sent)))))
     (when (null text) (return-from tokenize -1))
-    (let ((*flags* (%tok-flags sent)) (n (length text)) (i 0)
-          (bytes (make-array (1+ (length text)) :element-type 'fixnum)))
+    (let* ((*flags* (if *ls* (sf-tok-flags (ls-facts *ls*)) (%tok-flags sent))) (n (length text)) (i 0)
+           (bytes (make-array (1+ (length text)) :element-type 'fixnum))
+           (*tg* (when (tg-mode-p sent text) (make-tg text))))
       (declare (type fixnum n i))
+      ;; L-2.16e: a sentence with no C sentence has no C words: C must split it
+      (when (and *ls* (null *tg*)) (return-from tokenize -2))
       (incf *sentences-tokenized*)
-      (%wg-enable sent)
+      (unless *ls* (%wg-enable sent))
+      (when *tg*
+        (incf *tg-sentences*)
+        (setf (gethash (sb-sys:sap-int sent) *tg-pending*) *tg*))
       ;; the byte offset of each character, for the words' positions
       (loop with b fixnum = 0 for k from 0 below n
             do (setf (aref bytes k) b) (incf b (char-bytes (char text k)))
@@ -744,7 +961,7 @@ leave it to C (it is not valid UTF-8)."
       (if *lisp-wordgraph* (wg-create sent) (%tok-wordgraph-create sent))
       (when (flag 1) (if *lisp-wordgraph* (wg-add-sentence-word sent -1 -1 "LEFT-WALL" +mt-wall+)
                      (%tok-add-gword sent -1 -1 "LEFT-WALL" +mt-wall+)))
-      (flet ((space-p (k) (/= 0 (%tok-is-space sent (char-code (char text k))))))
+      (flet ((space-p (k) (/= 0 (char-class 0 (char-code (char text k))))))
         (loop
           (loop while (and (< i n) (space-p i)) do (incf i))
           (when (>= i n) (return))
@@ -758,19 +975,19 @@ leave it to C (it is not valid UTF-8)."
       (when (flag 2) (if *lisp-wordgraph* (wg-add-sentence-word sent -1 -1 "RIGHT-WALL" +mt-wall+)
                      (%tok-add-gword sent -1 -1 "RIGHT-WALL" +mt-wall+)))
       (if *lisp-wordgraph* (wg-terminator sent) (%tok-wordgraph-terminator sent))
-      (loop for word = (%tok-queue-word sent)
-            until (null-sap word)
-            do (if (= (%tok-step word) +ts-done+)
+      (loop for word = (g-queue-word)
+            until (gnull-p word)
+            do (if (= (tok-step word) +ts-done+)
                    (if *lisp-wordgraph* (wg-remqueue sent) (%tok-remqueue sent))
                    (progn (separate-word word)
-                          (%tok-set-step word +ts-done+))))
+                          (tok-set-step word +ts-done+))))
       ;; a word of the sentence, not only the walls?
-      (loop for word = (%tok-first-word sent) then (%tok-next0 word)
-            until (null-sap (%tok-next0 word))
-            do (let ((mt (%tok-morpheme-type word)))
+      (loop for word = (g-root) then (tok-next0 word)
+            until (gnull-p (tok-next0 word))
+            do (let ((mt (tok-morpheme-type word)))
                  (when (and (/= mt +mt-infrastructure+) (/= mt +mt-wall+))
                    (return-from tokenize 1))))
-      (%tok-wordgraph-delete sent)
+      (if *tg* (remhash (sb-sys:sap-int sent) *tg-pending*) (%tok-wordgraph-delete sent))
       0)))
 
 (sb-alien::define-alien-callable lg-tokenize sb-alien:int ((sent sb-sys:system-area-pointer))

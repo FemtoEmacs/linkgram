@@ -89,6 +89,7 @@ const char *intersect_strings(String_set *sset, const Connector *c1,
  */
 void compute_link_names(Linkage lkg, String_set *sset)
 {
+	lg_lk_views(lkg); /* L-2.15e: C reads the linkage */
 	size_t i;
 	for (i = 0; i < lkg->num_links; i++)
 	{

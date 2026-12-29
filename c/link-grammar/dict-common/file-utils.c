@@ -308,12 +308,17 @@ static void *dict_file_open(const char *fullname, const void *how)
  * directory path cache.
  */
 #define NOTFOUND(fp) ((NULL == (fp)) ? " (Not found)" : "")
+/* Dictionary data directory path cache -- per-thread storage. */
+static TLS char *path_found;
+/* linkgram, L-2.17a: the folder where the open dictionary was found, where
+ * its other files are (src/dictionary-records.lisp reads the word files). */
+link_public_api(const char *) lg_dict_data_path(void);
+const char *lg_dict_data_path(void) { return path_found; }
+
 void * object_open(const char *filename,
                    void * (*opencb)(const char *, const void *),
                    const void * user_data)
 {
-	/* Dictionary data directory path cache -- per-thread storage. */
-	static TLS char *path_found;
 	char *completename = NULL;
 	void *fp = NULL;
 	char *data_dir = NULL;

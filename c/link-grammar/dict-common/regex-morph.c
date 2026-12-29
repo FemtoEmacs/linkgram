@@ -581,3 +581,25 @@ void free_regexs(Regex_node *rn)
 		rn = next;
 	}
 }
+
+/**
+ * linkgram (L-2.15i): one node of a chain of patterns, for Lisp to keep
+ * the chain and match it itself.  Returns the next node; FIELDS gets the
+ * Lisp pattern's number (-1: C matches it; -2: not compiled), whether the
+ * node is negated, and its capture group; *NAME its name (the
+ * dictionary's string).
+ */
+link_public_api(const Regex_node *)
+lg_rx_node(const Regex_node *rn, int *fields, const char **name);
+const Regex_node *lg_rx_node(const Regex_node *rn, int *fields, const char **name)
+{
+#if HAVE_REGEX_H
+	fields[0] = (rn->re == NULL) ? -2 : ((const reg_info *)rn->re)->lisp;
+#else
+	fields[0] = (rn->re == NULL) ? -2 : -1;
+#endif
+	fields[1] = rn->neg;
+	fields[2] = rn->capture_group;
+	*name = rn->name;
+	return rn->next;
+}

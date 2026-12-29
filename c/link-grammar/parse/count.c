@@ -13,6 +13,7 @@
 /*************************************************************************/
 
 #include <limits.h>
+#include "print/print-util.h"
 #include <inttypes.h>                   // PRIu64
 #if HAVE_THREADS_H && !__EMSCRIPTEN__
 #include <threads.h>
@@ -88,6 +89,9 @@ typedef struct
 } count_expectation;
 
 /* Using the word-vectors for very short sentences has too much overhead. */
+/* A deterministic work bound is used only by differential tests. */
+static TLS bool count_test_mode, count_test_exhausted;
+static TLS unsigned int count_test_work_limit;
 static const size_t min_len_word_vector = 10; /* This is just an estimation. */
 
 /* Special values for Table_lrcnt fields null_count and check_next. */
@@ -118,6 +122,8 @@ struct count_context_s
 	bool    exhausted;
 	uint8_t num_growth;       /* Number of table growths, for debug */
 	bool    is_short;
+	bool native_memo, memo_mirror;
+	Count_bin native_lookup_value;
 	uint32_t checktimer;      /* Avoid excess system calls */
 	size_t table_size;        /* Can exceed 2**32 during generation. */
 	size_t table_mask;        /* 2**table_size -1 */
@@ -129,6 +135,21 @@ struct count_context_s
 	COUNT_COST(uint64_t count_cost[3];)
 };
 
+/* L-2.14: counts live in Lisp hash tables. C callers receive a borrowed
+ * scalar result; no Lisp object address crosses the foreign boundary. */
+typedef int (*lg_storage_lookup_fn)(count_context_t *,int,int,const Connector *,const Connector *,unsigned int);
+typedef void (*lg_storage_release_fn)(count_context_t *);
+static lg_storage_lookup_fn storage_lookup;
+static lg_storage_release_fn storage_release;
+typedef int (*lg_storage_snapshot_fn)(count_context_t *,const char *,unsigned int,int,int,unsigned int);
+typedef int (*lg_storage_mutate_fn)(count_context_t *,int,int,unsigned int);
+typedef int (*lg_storage_no_count_fn)(count_context_t *,int,Connector *,unsigned int,unsigned int);
+typedef match_list_cache *(*lg_storage_cached_fn)(count_context_t *,int,int,Connector *);
+static lg_storage_no_count_fn storage_no_count;
+static lg_storage_cached_fn storage_cached;
+static lg_storage_snapshot_fn storage_snapshot;
+static lg_storage_mutate_fn storage_mutate;
+static bool native_memo_enabled, native_memo_verify;
 /* Wikipedia claims that load factors of 0.6 to 0.75 are OK, and that
  * a load factor of less than 0.25 is pointless. We set it to 0.333.
  */
@@ -275,7 +296,7 @@ static void init_table(count_context_t *ctxt)
 
 static void free_table_lrcnt(count_context_t *ctxt)
 {
-	if (ctxt->is_short) return;
+	if (ctxt->is_short || ctxt->native_memo) return;
 
 	if (verbosity_level(D_COUNT))
 	{
@@ -610,8 +631,8 @@ static Count_bin table_store(count_context_t *ctxt,
  * the entry is not found).
  * @return The count for this quintuple if there, NULL otherwise.
  */
-inline Count_bin *
-table_lookup(count_context_t *ctxt, int lw, int rw,
+static Count_bin *
+table_lookup_c(count_context_t *ctxt, int lw, int rw,
              const Connector *le, const Connector *re,
              unsigned int null_count, size_t *hash)
 {
@@ -643,10 +664,13 @@ table_lookup(count_context_t *ctxt, int lw, int rw,
 	return NULL;
 }
 
-extern  Count_bin *
-table_lookup(count_context_t *, int, int,
-             const Connector *, const Connector *,
-             unsigned int, size_t *);
+Count_bin *table_lookup(count_context_t *c,int lw,int rw,const Connector *le,const Connector *re,unsigned int nc,size_t *hash) {
+ if(!c->native_memo)return table_lookup_c(c,lw,rw,le,re,nc,hash);
+ int value=storage_lookup(c,lw,rw,le,re,nc);
+ if(value==-2)c->sent->lisp_count_error=true;
+ if(value<0)return NULL;
+ c->native_lookup_value=value;return &c->native_lookup_value;
+}
 
 /**
  * Generate a word skip vector.
@@ -891,6 +915,7 @@ bool no_count(count_context_t *ctxt, int dir, Connector *c,
               unsigned int wordvec_index, unsigned int null_count)
 {
 	if (ctxt->is_short) return false;
+	if(ctxt->native_memo){int v=storage_no_count(ctxt,dir,c,wordvec_index,null_count);if(v<0)ctxt->sent->lisp_count_error=true;return v>0;}
 
 	wordvecp wvp = ctxt->table_lrcnt[dir].tracon_wvp[c->tracon_id];
 	if (wvp == NULL) return false;
@@ -904,6 +929,7 @@ match_list_cache *get_cached_match_list(count_context_t *ctxt, int dir, int w,
 {
 	if (ctxt->sent->null_count != 0) return NULL;
 	if (ctxt->is_short) return NULL;
+	if(ctxt->native_memo)return storage_cached(ctxt,dir,w,c);
 
 	wordvecp wv = ctxt->table_lrcnt[dir].tracon_wvp[c->tracon_id];
 	if (wv == NULL) return NULL;
@@ -930,8 +956,10 @@ static bool is_panic(count_context_t *ctxt)
 	 * exhausted.  checktimer is a device to avoid a gazillion system calls
 	 * to get the timer value. On circa-2018 machines, it results in
 	 * several timer calls per second. */
-	if (ctxt->exhausted) return true;
+	if (ctxt->exhausted || ctxt->sent->lisp_fast_match_error || ctxt->sent->lisp_count_error) return true;
 	ctxt->checktimer++;
+	if (count_test_mode && count_test_work_limit &&
+	    ctxt->checktimer >= count_test_work_limit) {ctxt->exhausted=true;return true;}
 	if (((0 == ctxt->checktimer%(1<<18)) && (ctxt->current_resources != NULL) &&
 	     //fprintf(stderr, "T") &&
 	     resources_exhausted(ctxt->current_resources)))
@@ -1694,6 +1722,48 @@ static Count_bin do_count(const char dlabel[], count_context_t *ctxt,
  * used anywhere, and a 3-5% speedup is available if it is avoided.
  * We plan to use this histogram, later ....
  */
+/* L-2.9: Lisp computes counts; C owns the tables and matching storage. */
+typedef int (*lg_count_fn)(count_context_t *);
+static lg_count_fn lisp_count;
+static TLS unsigned int count_c_calls, count_lisp_calls;
+static TLS char *count_trace_file;
+static TLS bool count_trace_error;
+link_public_api(void) lg_set_count(lg_count_fn);
+void lg_set_count(lg_count_fn fn) {lisp_count=fn;}
+link_public_api(int) lg_count_test_mode(void);
+int lg_count_test_mode(void) {return count_test_mode;}
+static int count_entry_cmp(const void *a,const void *b) {
+ const Table_tracon *x=*(const Table_tracon *const *)a,*y=*(const Table_tracon *const *)b;
+ if(x->l_id!=y->l_id) return (x->l_id>y->l_id)?1:-1;
+ if(x->r_id!=y->r_id) return (x->r_id>y->r_id)?1:-1;
+ return (x->null_count>y->null_count)-(x->null_count<y->null_count);
+}
+static void count_snapshot(count_context_t *ctxt,int result) {
+ if(!count_test_mode) return;
+ count_test_exhausted=ctxt->exhausted;
+ if(!count_trace_file) {count_trace_error=true;return;}
+ if(ctxt->native_memo) {
+  if(!storage_snapshot || storage_snapshot(ctxt,count_trace_file,ctxt->sent->null_count,result,ctxt->exhausted,ctxt->checktimer)<0)count_trace_error=true;
+  return;
+ }
+ FILE *out=fopen(count_trace_file,"a");
+ if(!out) {count_trace_error=true;return;}
+ size_t n=0;
+ for(size_t h=0;h<ctxt->table_size;h++)
+  for(Table_tracon *t=ctxt->table[h];t;t=t->next) n++;
+ Table_tracon **entries=malloc((n?n:1)*sizeof(*entries));size_t i=0;
+ for(size_t h=0;h<ctxt->table_size;h++)
+  for(Table_tracon *t=ctxt->table[h];t;t=t->next) entries[i++]=t;
+ lg_qsort(entries,n,sizeof(*entries),count_entry_cmp);
+ fprintf(out,"count nulls %u total %d entries %zu exhausted %d work %u\n",ctxt->sent->null_count,result,n,ctxt->exhausted,ctxt->checktimer);
+ for(i=0;i<n;i++) {
+  Table_tracon *t=entries[i];
+  fprintf(out,"%d %d %u %d\n",t->l_id,t->r_id,t->null_count,(int)hist_total(&t->count));
+ }
+ free(entries);
+ if(ferror(out)) count_trace_error=true;
+ if(fclose(out)) count_trace_error=true;
+}
 int do_parse(Sentence sent, fast_matcher_t *mchxt, count_context_t *ctxt,
              Parse_Options opts)
 {
@@ -1705,9 +1775,20 @@ int do_parse(Sentence sent, fast_matcher_t *mchxt, count_context_t *ctxt,
 	ctxt->islands_ok = opts->islands_ok;
 	ctxt->mchxt = mchxt;
 
-	hist = do_count("E", ctxt, -1, sent->length, NULL, NULL, sent->null_count+1);
+	if(lisp_count) {
+  count_lisp_calls++;
+  int result=lisp_count(ctxt);
+  if(result<0) return -1; /* No extraction or C retry after a failed callback. */
+  hist=result;
+ } else {
+  count_c_calls++;
+  hist = do_count("E", ctxt, -1, sent->length, NULL, NULL, sent->null_count+1);
+ }
+ if(sent->lisp_fast_match_error) return -1;
+ count_snapshot(ctxt,(int)hist_total(&hist));
 
-	table_stat(ctxt);
+
+	if(!ctxt->native_memo || ctxt->memo_mirror)table_stat(ctxt);
 	return (int)hist_total(&hist);
 }
 
@@ -1718,10 +1799,12 @@ count_context_t * alloc_count_context(Sentence sent, Tracon_sharing *ts)
 	memset(ctxt, 0, sizeof(count_context_t));
 
 	ctxt->sent = sent;
+	ctxt->native_memo=native_memo_enabled;
+	ctxt->memo_mirror=ctxt->native_memo && native_memo_verify;
 	ctxt->is_short = !ENABLE_TABLE_LRCNT ||
 		((sent->length <= min_len_word_vector) && !IS_GENERATION(ctxt->sent->dict));
 
-	if (!ctxt->is_short)
+	if (!ctxt->is_short && !ctxt->native_memo)
 	{
 		/* next_id keeps the last tracon_id used, so we need +1 for array size.  */
 		for (unsigned int dir = 0; dir < 2; dir++)
@@ -1729,6 +1812,13 @@ count_context_t * alloc_count_context(Sentence sent, Tracon_sharing *ts)
 
 		init_table_lrcnt(ctxt);
 	}
+
+ /* Keep only the context shell and the still-shared word-skip caches.
+  * Ordinary runs allocate no C memo buckets or Table_tracon elements. */
+ if(ctxt->native_memo && !ctxt->memo_mirror) {
+  if(sent->Table_tracon_pool)pool_reuse(sent->Table_tracon_pool);
+  return ctxt;
+ }
 
 	/* consecutive blocks of this many words are considered as
 	 * one null link. */
@@ -1770,6 +1860,131 @@ void free_count_context(count_context_t *ctxt, Sentence sent)
 	           "disjunct %"PRIu64", null_count %"PRIu64"\n",
 	            ctxt->count_cost[0], ctxt->count_cost[1], ctxt->count_cost[2]);)
 
+	if(storage_release)storage_release(ctxt);
 	free_table_lrcnt(ctxt);
 	free(ctxt);
 }
+
+/* Opaque accessors and cache storage. No recursive counting is done here. */
+#define CT_API(ret,name,args) link_public_api(ret) name args; ret name args
+CT_API(Sentence,lg_ct_sentence,(count_context_t *c)) {return c->sent;}
+/* L-2.15h: is_panic() in Lisp (src/count.lisp): where its fields are,
+ * for Lisp to read and write them without a call; what does not change
+ * while counting; and the resource check, every 2^18 counts. */
+CT_API(int,lg_ct_offset,(int k)) {
+ switch(k) {case 0:return (int)offsetof(count_context_t,exhausted);case 1:return (int)offsetof(count_context_t,checktimer);
+ case 2:return (int)offsetof(struct Sentence_s,lisp_fast_match_error);case 3:return (int)offsetof(struct Sentence_s,lisp_count_error);
+ case 4:return (int)sizeof(((count_context_t *)0)->checktimer);case 5:return (int)sizeof(bool);default:abort();}
+}
+CT_API(unsigned int,lg_ct_work_limit_now,(void)) {return count_test_mode?count_test_work_limit:0;}
+CT_API(int,lg_ct_has_resources,(count_context_t *c)) {return c->current_resources!=NULL;}
+CT_API(int,lg_ct_resources_poll,(count_context_t *c)) {
+ if(resources_exhausted(c->current_resources)){c->exhausted=true;return 1;}return 0;
+}
+CT_API(int,lg_ct_get,(count_context_t *c,int f)) {
+ switch(f) {case 0:return c->is_short;case 1:return c->islands_ok;
+ case 2:return c->sent->null_count;case 3:return is_panic(c);case 4:return c->native_memo;case 5:return c->memo_mirror;case 6:return pool_num_elements_issued(c->sent->Table_tracon_pool);default:abort();}
+}
+CT_API(int,lg_ct_lookup,(count_context_t *c,int lw,int rw,Connector *le,Connector *re,unsigned int nc)) {
+ Count_bin *p=table_lookup(c,lw,rw,le,re,nc,NULL);return p?(int)hist_total(p):-1;
+}
+CT_API(int,lg_ct_store,(count_context_t *c,int lw,int rw,Connector *le,Connector *re,unsigned int nc,int v)) {
+ size_t h=0;table_lookup_c(c,lw,rw,le,re,nc,&h);return table_store(c,lw,rw,le,re,nc,h,v);
+}
+CT_API(wordvecp,lg_ct_wordvec,(count_context_t *c,Connector *le,Connector *re)) {
+ wordvecp *p=get_lrcnt_wvpa(c,le,re);return alloc_lrcnt_wv(c,p,le,re);
+}
+CT_API(wordvecp,lg_ct_wordvec_at,(wordvecp v,int i)) {return &v[i];}
+CT_API(int,lg_ct_vec_get,(wordvecp v,int f)) {
+ switch(f) {case 0:return v->status;case 1:return v->null_count;
+ case 2:return v->check_next;default:abort();}
+}
+CT_API(void,lg_ct_vec_set,(wordvecp v,int f,int x)) {
+ switch(f) {case 0:v->status=x;break;case 1:v->null_count=x;break;
+ case 2:v->check_next=x;break;default:abort();}
+}
+CT_API(match_list_cache *,lg_ct_cached,(count_context_t *c,int dir,int w,Connector *con)) {return get_cached_match_list(c,dir,w,con);}
+CT_API(int,lg_ct_cached_count,(match_list_cache *m,unsigned int i)) {return m[i].count;}
+CT_API(uint64_t,lg_ct_form,(count_context_t *c,int w,Connector *le,int lw,Connector *re,int rw,match_list_cache *ml,match_list_cache *mr)) {
+ return form_match_list(c->mchxt,w,le,lw,re,rw,ml,mr);
+}
+CT_API(Disjunct *,lg_ct_element,(count_context_t *c,uint64_t i)) {return get_match_list_element(c->mchxt,i);}
+CT_API(void,lg_ct_pop,(count_context_t *c,uint64_t i)) {pop_match_list(c->mchxt,i);}
+CT_API(int,lg_ct_disj_get,(Disjunct *d,int f)) {
+ switch(f) {case 0:return d->match_left;case 1:return d->match_right;
+ case 2:return d->rcount_index;case 3:return d->lrcount;default:abort();}
+}
+CT_API(void,lg_ct_disj_set,(Disjunct *d,int f,int v)) {
+ switch(f) {case 0:d->match_left=!!v;break;case 1:d->match_right=!!v;break;
+ case 3:d->lrcount=v;break;default:abort();}
+}
+CT_API(void,lg_ct_cache_list,(wordvecp v,count_context_t *c,uint64_t mlb,int dir)) {lrcnt_cache_match_list(v,c,mlb,dir);}
+CT_API(void,lg_ct_test_mode,(int on)) {count_test_mode=!!on;count_test_exhausted=false;}
+CT_API(void,lg_ct_reset_calls,(void)) {count_c_calls=count_lisp_calls=0;}
+CT_API(unsigned int,lg_ct_calls,(int lisp)) {return lisp?count_lisp_calls:count_c_calls;}
+CT_API(wordvecp,lg_ct_existing,(count_context_t *c,int dir,Connector *con)) {return c->table_lrcnt[dir].tracon_wvp[con->tracon_id];}
+CT_API(int,lg_ct_clamp_oracle,(int64_t n)) {w_Count_bin v=n;parse_count_clamp(&v);return v;}
+CT_API(int64_t,lg_ct_side_oracle,(int a,int b,int c,int d,int lm,int rm)) {
+ Connector le={.multi=!!lm},re={.multi=!!rm};Count_bin counts[4]={a,b,c,d};
+ return scount("test",NULL,counts,0,1,&le,&re,0);
+}
+CT_API(wordvecp,lg_ct_test_entry,(int status,int old)) {
+ wordvecp v=calloc(1,sizeof(*v));v->status=status;v->null_count=old;return v;
+}
+CT_API(int,lg_ct_cache_oracle,(int status,int old,unsigned int nc)) {
+ count_expectation e={.status=status,.null_count=old};unsigned int first=0;
+ wordvecp v=lrcnt_check(&e,nc,&first);
+ return ((v==&lrcnt_cache_zero)?2:(v==NULL)?1:0)*512+first;
+}
+CT_API(int,lg_ct_test_mutate,(count_context_t *c)) {
+ if(c->native_memo)return storage_mutate(c,-1,c->sent->length,c->sent->null_count+1);
+ Count_bin *p=table_lookup_c(c,-1,c->sent->length,NULL,NULL,c->sent->null_count+1,NULL);
+ if(!p) return 0;*p=(*p==0)?1:0;return 1;
+}
+CT_API(int,lg_ct_trace_file,(const char *name)) {
+ free(count_trace_file);count_trace_file=strdup(name);count_trace_error=false;
+ FILE *out=fopen(name,"w");if(!out) {count_trace_error=true;return 0;}
+ if(fclose(out)) {count_trace_error=true;return 0;}return 1;
+}
+CT_API(int,lg_ct_trace_ok,(void)) {return !count_trace_error;}
+CT_API(void,lg_ct_work_limit,(unsigned int n)) {count_test_work_limit=n;}
+CT_API(int,lg_ct_test_exhausted,(void)) {return count_test_exhausted;}
+#undef CT_API
+
+link_public_api(void) lg_set_count_storage(int on,int verify,lg_storage_lookup_fn lookup,lg_storage_release_fn release,lg_storage_snapshot_fn snapshot,lg_storage_mutate_fn mutate);
+void lg_set_count_storage(int on,int verify,lg_storage_lookup_fn lookup,lg_storage_release_fn release,lg_storage_snapshot_fn snapshot,lg_storage_mutate_fn mutate) {
+ native_memo_enabled=!!on;native_memo_verify=!!verify;storage_lookup=lookup;storage_release=release;storage_snapshot=snapshot;storage_mutate=mutate;
+}
+link_public_api(int) lg_storage_tracon(const Connector *c);
+int lg_storage_tracon(const Connector *c) {return c->tracon_id;}
+
+link_public_api(void) lg_set_count_cache_storage(lg_storage_no_count_fn no_count,lg_storage_cached_fn cached);
+void lg_set_count_cache_storage(lg_storage_no_count_fn no_count,lg_storage_cached_fn cached) {storage_no_count=no_count;storage_cached=cached;}
+link_public_api(fast_matcher_t *) lg_storage_count_matcher(count_context_t *c);
+fast_matcher_t *lg_storage_count_matcher(count_context_t *c) {return c->mchxt;}
+static TLS uint64_t storage_cache_live;
+link_public_api(match_list_cache *) lg_storage_cache_new(unsigned int n);
+match_list_cache *lg_storage_cache_new(unsigned int n) {match_list_cache *p=calloc((size_t)n+1,sizeof(match_list_cache));if(p)storage_cache_live++;return p;}
+link_public_api(void) lg_storage_cache_set(match_list_cache *m,unsigned int i,Disjunct *d,int count);
+void lg_storage_cache_set(match_list_cache *m,unsigned int i,Disjunct *d,int count) {m[i].d=d;m[i].count=count;}
+link_public_api(void) lg_storage_cache_free(match_list_cache *m);
+void lg_storage_cache_free(match_list_cache *m) {if(m)storage_cache_live--;free(m);}
+/* Test trace I/O uses C's newline convention on every platform. The
+ * records passed here are read from the authoritative Lisp table. */
+link_public_api(FILE *) lg_storage_trace_open(const char *path,unsigned int nc,int result,uint64_t n,int exhausted,unsigned int work);
+FILE *lg_storage_trace_open(const char *path,unsigned int nc,int result,uint64_t n,int exhausted,unsigned int work) {
+ FILE *out=fopen(path,"a");if(out)fprintf(out,"count nulls %u total %d entries %zu exhausted %d work %u\n",nc,result,(size_t)n,exhausted,work);return out;
+}
+link_public_api(void) lg_storage_trace_row(FILE *out,int l,int r,unsigned int nc,int value);
+void lg_storage_trace_row(FILE *out,int l,int r,unsigned int nc,int value) {fprintf(out,"%d %d %u %d\n",l,r,nc,value);}
+link_public_api(int) lg_storage_trace_close(FILE *out);
+int lg_storage_trace_close(FILE *out) {int bad=ferror(out);if(fclose(out))bad=1;return bad?-1:0;}
+link_public_api(uint64_t) lg_storage_cache_live(void);
+uint64_t lg_storage_cache_live(void) {return storage_cache_live;}
+link_public_api(unsigned int) lg_storage_count_records(count_context_t *c,int kind);
+unsigned int lg_storage_count_records(count_context_t *c,int kind) {
+ switch(kind){case 0:return pool_num_elements_issued(c->sent->Table_tracon_pool);
+ case 1:return pool_num_elements_issued(c->sent->wordvec_pool);case 2:return pool_num_elements_issued(c->mlc_pool);default:abort();}
+}
+link_public_api(void) lg_storage_count_fail(count_context_t *c);
+void lg_storage_count_fail(count_context_t *c) {c->sent->lisp_count_error=true;}

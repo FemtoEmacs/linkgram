@@ -13,6 +13,7 @@
 
 #include "api-structures.h"
 #include "dialect.h"
+#include "native-token-data.h"
 #include "dict-api.h"                   // cost_stringify
 #include "dict-common.h"
 #include "dict-structures.h"
@@ -200,6 +201,7 @@ static void print_cost_table(Dictionary dict, Dialect *di, dialect_info *dinfo)
 
 void free_cost_table(Parse_Options opts)
 {
+	lg_md_cost_release(opts);
 	free(opts->dialect.cost_table);
 	opts->dialect.cost_table = NULL;
 }
@@ -219,7 +221,7 @@ const char no_dialect[] = "(unset the dialect option)\n";
  * (but section[0] which points to the default section).
  * @return \c true on success, \c false on failure.
  */
-bool setup_dialect(Dictionary dict, Parse_Options opts)
+bool lg_setup_dialect_c(Dictionary dict, Parse_Options opts)
 {
 	Dialect *di = dict->dialect;
 	dialect_info *dinfo = &opts->dialect;
@@ -299,4 +301,14 @@ bool setup_dialect(Dictionary dict, Parse_Options opts)
 		print_cost_table(dict, di, dinfo);
 
 	return true;
+}
+
+/* The C algorithm receives temporary tables built from native metadata. */
+bool setup_dialect(Dictionary dict, Parse_Options opts)
+{
+ if (!dict->native_metadata) return lg_setup_dialect_c(dict, opts);
+ if (!lg_md_publish(dict)) return false;
+ if (!lg_md_cost_restore(dict, opts)) { free_cost_table(opts); return false; }
+ if (!lg_setup_dialect_c(dict, opts)) { free_cost_table(opts); return false; }
+ return lg_md_cost_take(dict, opts);
 }

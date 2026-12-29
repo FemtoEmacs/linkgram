@@ -13,6 +13,7 @@
 /*************************************************************************/
 
 #include "api-structures.h"
+#include "native-token-data.h"
 #include "dict-common/dict-api.h"
 #include "dict-common/dict-common.h"
 #include "dict-common/dict-defines.h" // for RIGHT_WALL_WORD
@@ -380,6 +381,7 @@ bool build_sentence_expressions(Sentence sent, Parse_Options opts)
 #define LX_API(ret, name, args) link_public_api(ret) name args; ret name args
 LX_API(void, lg_lx_begin, (Sentence s)) {s->dict->start_lookup(s->dict,s);}
 LX_API(void, lg_lx_end, (Sentence s)) {s->dict->end_lookup(s->dict,s);}
+LX_API(Dictionary, lg_lx_dict, (Sentence s)) {return s->dict;}
 LX_API(int, lg_lx_flags, (Sentence s)) {
  return (s->dict->unknown_word_defined?1:0)|(s->dict->use_unknown_word?2:0)|(IS_GENERATION(s->dict)?4:0);
 }
@@ -407,7 +409,7 @@ LX_API(X_node *, lg_lx_slot, (Sentence s,unsigned int i)) {return s->word[i].x;}
 LX_API(void, lg_lx_set_slot, (Sentence s,unsigned int i,X_node *x)) {s->word[i].x=x;}
 LX_API(Exp *, lg_lx_clone, (Sentence s,Exp *e)) {Exp *n=pool_alloc(s->Exp_pool);*n=*e;return n;}
 LX_API(int, lg_lx_tag, (Exp *e)) {return e->tag_type;}
-LX_API(float, lg_lx_dialect, (Exp *e,Parse_Options opts)) {return opts->dialect.cost_table[e->tag_id];}
+LX_API(float, lg_lx_dialect, (Exp *e,Parse_Options opts)) {return lg_md_cost(opts,e->tag_id);}
 LX_API(void, lg_lx_cost, (Exp *e,float cost)) {e->cost=cost;}
 LX_API(void, lg_lx_first, (Exp *e,Exp *first)) {e->operand_first=first;}
 LX_API(void, lg_lx_enext, (Exp *e,Exp *next)) {e->operand_next=next;}

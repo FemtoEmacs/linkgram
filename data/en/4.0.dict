@@ -697,6 +697,11 @@ USMC.y USN.y:
 /en/words/words.n.2.s :
   <marker-common-entity> or <generic-plural-id>;
 
+% linkgram (28 December 2026): words.n.2.s has "inputs", not "outputs".
+% RULE-BEGIN missing-nouns
+outputs.n: <marker-common-entity> or <generic-plural-id>;
+% RULE-END missing-nouns
+
 <PL-GREEK-LETTER-AND-NUMBER>: <generic-plural-id>;
 
 % plural nouns not ending in "s"
@@ -769,6 +774,19 @@ USMC.y USN.y:
 % absolutism.n absorption.n abstinence.n abundance.n academia.n
 /en/words/words.n.3-vowel /en/words/words.lang.3-vowel:
   <marker-common-entity> or <mass-vowel-noun>;
+
+% linkgram (28 December 2026): "assignment" was a countable noun only,
+% unlike "allocation" and "selection": "by random assignment".  The others
+% were verbs only.
+% RULE-BEGIN missing-nouns
+assignment.n-u: <marker-common-entity> or <mass-vowel-noun>;
+transform.n: <marker-common-entity> or <common-const-noun>;
+endeavor.n X-ray.n x-ray.n: <marker-common-entity> or <common-vowel-noun>;
+transforms.n X-rays.n x-rays.n endeavors.n emails.n phenotypes.n
+backports.n segfaults.n: <marker-common-entity> or <generic-plural-id>;
+% a Unix command, as cp and mkdir, which are guessed (unknown words)
+ls.n: [<entity-singular>]0.06;
+% RULE-END missing-nouns
 /en/words/words.n.3-const /en/words/words.lang.3-const:
   <marker-common-entity> or <mass-const-noun>;
 
@@ -944,6 +962,12 @@ number.i batch.i group.i type.i:
   (OFd+ & (NIn+ or Dm+) & {A-} & {Dmcn-})
   or <marker-common-entity>
   or [<generic-plural-id>];
+
+% linkgram (28 December 2026): without an article after a preposition, or
+% joined: "they differ in cell type or state", "such as type and stage".
+% RULE-BEGIN bare-type
+type.mu stage.mu: {@AN-} & (Ju- or <noun-and-u>);
+% RULE-END bare-type
 
 <kind-of>:
   ({@AN-} & @A- & U+ &
@@ -1664,6 +1688,14 @@ many:
   or (OFd+ & Dmc+)
   or ((({EAx-} & {DD-}) or H-) & <noun-rel-p> & ([<noun-main-p>] or <rel-clause-p>));
 
+% linkgram (28 December 2026): "they meet many, if not all, requirements",
+% "many, if not all, of the requirements".
+% RULE-BEGIN if-not-all
+if_not_all.q if_not_most.q if_not_every.q but_not_all.q:
+  Xd- & Xc+ & XNM-;
+many.q most.q several.q some.q: XNM+ & (Dmc+ or (<noun-rel-p> & <noun-main-p>));
+% RULE-END if-not-all
+
 % A naked <noun-main2-x> costs more than one with other links,
 % so that ditransitive verbs don't get spurious links to all.a
 % XXX can this be tightened up??
@@ -2130,6 +2162,14 @@ S.n T.n U.n V.n W.n X.n Y.n Z.n:
   or <noun-main-s>
   or <noun-and-s>;
 
+% linkgram (28 December 2026): a letter that names a thing modifies a noun,
+% as other names do: "a C distribution", "the R package".  Not A, which at
+% the start of a sentence is the article: *"A cats sleep"; nor O: "O mother".
+% RULE-BEGIN letter-modifier
+B.l C.l D.l E.l F.l G.l H.l J.l K.l L.l M.l N.l P.l Q.l R.l S.l T.l
+U.l V.l W.l X.l Y.l Z.l: AN+;
+% RULE-END letter-modifier
+
 % Given-name initials:
 A. B. C. D. E. F. G. H. I. J. K. L. M. N.
 O. P. Q. R. S. T. U. V. W. X. Y. Z. :
@@ -2143,6 +2183,11 @@ O. P. Q. R. S. T. U. V. W. X. Y. Z. :
 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28
 29 30 31:
 <NUMBERS> or TM- or [[G+]];
+
+% linkgram (28 December 2026): "10+ million lines", "10+ years" (4.0.regex).
+% RULE-BEGIN number-plus
+<NUMBERS-PLUS>: NN+ or ND+ or NIn+ or ({DD-} & Dmcn+);
+% RULE-END number-plus
 
 % Ordinals - day-of-month expressions.
 % Used only in expressions such as "December 2nd"
@@ -2537,11 +2582,21 @@ per "/.per": Us+ & Mp-;
 % Pv- & OFj+: "knowledge was gained of the activities"
 <verb-pv>:
   ({@E-} & ((Pv- & {hPFt-} & {<verb-wall>} & {OFj+}) or Mv-) & <mv-coord>)
+% RULE-BEGIN joined-passives
+  or ({@E-} & <mv-coord> & XPL+) or ({@E-} & XPR- & <mv-coord>)
+% RULE-END joined-passives
   or ({EA-} & Wx-);
 <verb-pvk>:
   ({@E-} & ((Pv- & {hPFt-} & {<verb-wall>} & {K+}) or Mv-) & <mv-coord>)
+% RULE-BEGIN joined-passives
+  or ({@E-} & {K+} & <mv-coord> & XPL+) or ({@E-} & XPR- & {K+} & <mv-coord>)
+% RULE-END joined-passives
   or ({EA-} & Wx-);
-<verb-pv-b>: {@E-} & ((Pv- & {hPFt-} & {<verb-wall>}) or Mv- or ({EA-} & Wx-));
+<verb-pv-b>: {@E-} & ((Pv- & {hPFt-} & {<verb-wall>}) or Mv- or ({EA-} & Wx-)
+% RULE-BEGIN joined-passives
+  or XPL+ or XPR-
+% RULE-END joined-passives
+);
 
 % used only in "as <past-participle>" constructions, which behave
 % kind of like manner adverbial phrases.  Only certain verbs have
@@ -2566,6 +2621,9 @@ per "/.per": Us+ & Mp-;
 % <verb-adj> can be... except for said.v-d
 <verb-adj>:
   (({@E-} or {@EA-} or {@AN-}) & ([A+]0.5 or Pa-))
+% RULE-BEGIN joined-participles
+  or [{@E-} & (XAL+ or XAR-)]0.1
+% RULE-END joined-participles
   or <verb-manner>;
 
 % Wi- & {NM+}: imperative numbered lists: "Step 5. Do this."
@@ -2694,8 +2752,16 @@ per "/.per": Us+ & Mp-;
 <verb-s-sp>: {@E-} & (((S- or SFsi-) & <verb-wall>) or (RS- & B-));
 <verb-s-pp>: {@E-} & PPf- & <verb-wall>;
 <verb-s-pg>: {@E-} & (Pgf- or Mg-);
-<verb-s-pv>: {@E-} & ((Pvf- & <verb-wall>) or Mv-) & <mv-coord>;
-<verb-s-pv-b>: {@E-} & ((Pvf- & <verb-wall>) or Mv-);
+<verb-s-pv>: ({@E-} & ((Pvf- & <verb-wall>) or Mv-) & <mv-coord>)
+% RULE-BEGIN joined-passives
+  or ({@E-} & <mv-coord> & XPL+) or ({@E-} & XPR- & <mv-coord>)
+% RULE-END joined-passives
+;
+<verb-s-pv-b>: ({@E-} & ((Pvf- & <verb-wall>) or Mv-))
+% RULE-BEGIN joined-passives
+  or ({@E-} & (XPL+ or XPR-))
+% RULE-END joined-passives
+;
 
 % These are the verb-form expressions for special verbs that can take
 % either filler-"it" or filler-"there" as a subject.
@@ -4159,6 +4225,16 @@ running.g beating.g catching.g driving.g striking.g:
   or (<verb-sp> & Xc+ & Pa+)
   or <verb-adj>
   or <verb-phrase-opener>;
+
+% RULE-BEGIN reduce-to
+% "The percentage reduces to less than 5%": without an object, reduce
+% needs "to" (MVk+), so that "The drug reduces." is still rejected.
+<vc-reduce>: {@MV+} & MVk+ & {@MV+} & {VC+};
+reduce.v-to: <verb-pl,i> & <vc-reduce>;
+reduces.v-to: <verb-s> & <vc-reduce>;
+reduced.v-to: <verb-sp,pp> & <vc-reduce>;
+reducing.v-to: <verb-pg> & <vc-reduce>;
+% RULE-END reduce-to
 
 % !?XXX many of the new additions fail some common sentences, such as:
 % The candle guttered. It plummeted to the bottom. Prices plummeted!
@@ -8766,6 +8842,13 @@ appreciating.v spending.v: <verb-pg> & <vc-appreciate>;
 <vc-make>:
   ((O+ or <b-minus> or OX+) & {
     (<mv-coord> & {I*j+ or Pa**j+ or B-})
+% linkgram (28 December 2026): "making this comparison impossible".
+% Post-processing refuses Pa**j with most singular objects ("Bad
+% predicative adj 62"), for "I want a gift inexpensive"; with "make" they
+% are correct, so this link has a name of its own.
+% RULE-BEGIN make-adjective
+    or (<mv-coord> & Pa**k+)
+% RULE-END make-adjective
     or ((K+ or AF-) & <mv-coord>)})
   or ((
     <vc-ditrans>
@@ -9953,6 +10036,9 @@ to.r:
   or ({NT-} & TO- & Xc+)
   or I*a+
   or ({JQ+} & ([J+] or Mgp+) & <prep-main-a>)
+% RULE-BEGIN reduce-to
+  or (J+ & MVk-)
+% RULE-END reduce-to
   or <locative>
   or [MVp- & B-]1.1
   or <null-prep-qu>;
@@ -9986,8 +10072,14 @@ other_than apart_from aside_from:
   (J+ or Mgp+) & (MVp- or (Xd- & Xc+ & (MVx- or E+))
   or [({Xc+ & {Xd-}} & dCO+)]);
 
+% linkgram (28 December 2026): Pv+, Pa+: "computed rather than established",
+% "happy rather than sad".
 rather_than:
-  (J+ or Mgp+ or Mp+ or I+) &
+  (J+ or Mgp+ or Mp+ or I+
+% RULE-BEGIN rather-than-participle
+  or Pv+ or Pa+
+% RULE-END rather-than-participle
+  ) &
     ((Xd- & Xc+ & (E+ or MVx-)) or MVp- or [({Xc+ & {Xd-}} & dCO+)]);
 
 instead_of because_of prior_to:
@@ -10865,6 +10957,19 @@ that.j-c:
 % RULE-END rhetorical-that
   ;
 
+% linkgram (28 December 2026): a relative clause after a short verb of
+% appearance: "Then machines appeared that don't obey", "a man came who
+% knew".  The verb gives its subject's number to the clause (XRLs, XRLp).
+% RULE-BEGIN late-relative
+that.xr who.xr which.xr: (XRLs- & Ss+) or (XRLp- & Sp+) or (XRL- & Cr+ & B+);
+appeared.xr came.xr arose.xr emerged.xr existed.xr occurred.xr:
+  {@E-} & ((Ss- & <verb-wall> & {@MV+} & XRLs+) or (Sp- & <verb-wall> & {@MV+} & XRLp+));
+appears.xr comes.xr arises.xr emerges.xr exists.xr occurs.xr:
+  {@E-} & Ss- & <verb-wall> & {@MV+} & XRLs+;
+appear.xr come.xr arise.xr emerge.xr exist.xr occur.xr:
+  {@E-} & Sp- & <verb-wall> & {@MV+} & XRLp+;
+% RULE-END late-relative
+
 % "that" as determiner.
 % D*u+: "Give me that thing"
 that.j-d: [{AL-} & D*u+];
@@ -11041,6 +11146,16 @@ and.j-g: [G- & G+]0.05;
 and.j-a but.j-a yet.j-a and_yet:
   ({Xd-} & hAJla- & {Xd-} & {EBb+} & hAJr+) & (A+ or Pa- or [MVa-] or dAJra-) & {<tot-verb>};
 
+% linkgram (28 December 2026): participles before a noun, joined to each
+% other or to an adjective: "treated and untreated cells", "healthy and
+% treated cells"; and to the nouns that name the other group of an
+% experiment: "the treated and control cultures".  XAL and XAR join them.
+% RULE-BEGIN joined-participles
+and.pt or.pt:
+  ((XAL- & (XAR+ or hAJra+)) or (hAJla- & XAR+)) & A+;
+control.pt placebo.pt baseline.pt reference.pt: XAR-;
+% RULE-END joined-participles
+
 % XJo-: either ... or ...
 or.j-a:
   ({Xd-} & hAJla- & {Xd-} & {XJo-} & hAJra+) & (A+ or Pa- or [MVa-] or dAJra-);
@@ -11063,6 +11178,13 @@ and.j-c or.j-c but.j-c yet.j-c:
     (((Pam- or Mam- or AFm+) & {@MV+}) or
     ({[ECa-]} & MVb-) or
     ({Xc+} & Am+));
+
+% linkgram (28 December 2026): "it is less expensive and faster (for him) to
+% run calculations than to build an airplane".
+% RULE-BEGIN than-to
+and.ct or.ct:
+  hAJlc- & hAJrc+ & Pafm- & {@MV+} & <toi-verb> & LE+;
+% RULE-END than-to
 
 % [MVa-] : "he ran the fastest and the farthest"
 and.j-s:
@@ -11144,6 +11266,13 @@ and.j-r or.j-r:
 <noun-conj-dep-u>: ({Xd-} & hSJlu- & hSJr+  & {[[Xc+]]}) or
                    ({Xd-} & hSJlp- & hSJru+ & {[[Xc+]]}) or
                    ({Xd-} & hSJls- & hSJru+ & {[[Xc+]]});
+
+% linkgram (28 December 2026): two nouns, the first a mass noun, as a plural
+% subject: "opinion and thought must be checked".
+% RULE-BEGIN joined-mass-nouns
+and.jm:
+  {Xd-} & hSJlu- & hSJr+ & {XJa-} & ((Spx+ & <CLAUSE>) or SIp-);
+% RULE-END joined-mass-nouns
 
 % Give AN+ a cost, because in general, we don't want to conjoin nouns,
 % and then use the resulting phrase to modify another noun ...
@@ -11313,6 +11442,17 @@ then.j-c: {Xd-} & XJc- & VJr+;
 
 and.j-v or.j-v: <verb-conjunction>;
 then.j-v: <verb-conjunction>;
+
+% linkgram (28 December 2026): passive participles joined, whatever their
+% form: "can be derived or proven", "it was broken and stolen", "seen,
+% heard and written".  The conjunctions above join only those that are also
+% past tenses (VJ).  XPL and XPR join the participles; the first ones are
+% joined by commas.
+% RULE-BEGIN joined-passives
+and.pp or.pp but.pp:
+  {Xd-} & XPL- & XPR+ & ((Pv- & {<verb-wall>}) or Mv-);
+",.pp": XPL- & XPR+ & XPL+;
+% RULE-END joined-passives
 
 % ditransitive conjunction: "I gave Bob a doll and Mary a gun"
 % Actually, optionally ditransitive, to cover more cases.
@@ -11515,6 +11655,12 @@ frank.a:
 % as to give a slight preference for the noun-form, if possible.
 <HYPHENATED-WORDS>.a:
   [<ordinary-adj> or <adj-phone>]0.04;
+
+% linkgram (28 December 2026): words joined by an en dash (4.0.regex):
+% "tumor–immune interactions", "the mother–child bond".
+% RULE-BEGIN en-dash
+<EN-DASH-WORDS>: [<ordinary-adj> or <adj-phone>]0.04;
+% RULE-END en-dash
 
 % Color names. Just like ordinary adjectives, except that the
 % color names themselves can be modified by other nouns, gerunds,
@@ -12193,6 +12339,17 @@ so.e:
   or O-
   or Js-;
 
+% RULE-BEGIN correctly-so
+% "Ten sentences were rejected, most of them correctly so."
+% "Ten sentences were rejected, and rightly so."
+% The adverb is needed (E-).  SQ: the quantity that the remark is about.
+so.qs: E- & ((SQ- & Xd- & MVx- & Xc+) or MVq-);
+most.qs many.qs some.qs several.qs all.qs both.qs few.qs half.qs
+none.qs each.qs one.qs two.qs three.qs four.qs five.qs six.qs seven.qs
+eight.qs nine.qs ten.qs: {OF+} & SQ+;
+and.qs but.qs: {Xd-} & MVx- & MVq+ & Xc+;
+% RULE-END correctly-so
+
 and_so and_thus:
   <fronted>;
 
@@ -12260,6 +12417,11 @@ significantly substantially:
   ({ECa-} & (
     ((Pam- or Mam- or AFm+ or ({EA-} & dAJrc-)) & {@MV+})
     or <comp-adj-misc>
+% linkgram (28 December 2026): as easier.a-c below, "it is faster for an
+% engineer to run calculations than to build an airplane".
+% RULE-BEGIN than-to
+    or (Pafm- & {@MV+} & <toi-verb> & LE+)
+% RULE-END than-to
   ))
   or (DG- & (TR+ or AF+) & {@MV+} & (ER- or (Wd- & Xc+ & ER+)));
 
@@ -12288,6 +12450,9 @@ higher.a-c deeper.a-c lower.a-c faster.a-c quicker.a-c slower.a-c:
   ({ECa-} & (
     ((Pam- or Mam- or AFm+ or ({EA-} & dAJrc-)) & {@MV+})
     or <comp-adj-misc>
+% RULE-BEGIN than-to
+    or (Pafm- & {@MV+} & <toi-verb> & LE+)
+% RULE-END than-to
     or MVb-
     or Qe+
     or <advcl-verb>
@@ -12933,6 +13098,14 @@ finally.e actually.e thusly.e:
   or (Wc- & (Xc+ or [()]) & Qd+)
   or ({Xc+ & {Xd-}} & EBm-);
 
+% linkgram (28 December 2026): a concessive clause without its verb:
+% "However clever the scientists (are), they would never ...".  The noun is
+% linked as an object is, but not the pronouns (Ox): *"However clever him".
+% RULE-BEGIN however-concessive
+however.cv:
+  Pa+ & (Os+ or Op+ or Ou+) & ((Xc+ & {Xd-} & dCO+) or (Xd- & {Xc+} & MVs-));
+% RULE-END however-concessive
+
 % TODO: "similarly" and "differently" get very different linking requirements.
 % see if these should be made the same.
 similarly.e:
@@ -13365,6 +13538,42 @@ RIGHT-WALL: RW- or ({@Xca-} & [[Xc-]]);
 "[.cit": (Mp- or MVp-) & NMn+ & XCT+;
 "].cit": XCT-;
 
+% linkgram (28 December 2026): LaTeX's citation commands, as in "the
+% original parser \cite{briscoe2002}."  The tokenizer cuts the last } off,
+% as punctuation; 4.0.regex recognizes the rest.  As [2] above, the citation
+% modifies the noun or the verb before it, and is closed by its own bracket.
+% [[ZZZ-]]: after any other word, as the quotation marks.
+% The space in \cite[Book~VII, 527b]{plato1935} makes two words of it: the
+% second one, 527b]{plato1935, is between the first and the }.
+% RULE-BEGIN latex-citation
+<LATEX-CITATION>: (Mp- or MVp- or [[ZZZ-]]) & XCT+;
+<LATEX-CITATION-KEY>: XCT- & XCT+;
+"}.cit": XCT-;
+% RULE-END latex-citation
+
+% linkgram (28 December 2026): a remark between parentheses inside the
+% sentence: "it works safely (we hope) through a backdoor".
+% RULE-BEGIN remark
+hope.pq think.pq believe.pq guess.pq suppose.pq suspect.pq know.pq:
+  Sp- & Xdp- & Xcp+ & MVx-;
+hopes.pq thinks.pq believes.pq guesses.pq supposes.pq suspects.pq knows.pq:
+  Ss- & Xdp- & Xcp+ & MVx-;
+% RULE-END remark
+
+% linkgram (28 December 2026): the order of an algorithm, "many O(n)
+% algorithms", "it runs in O(n log n)".  The tokenizer cuts the last ) off;
+% 4.0.regex recognizes the rest.  It is a name or an adjective, closed by
+% its own ) (XCO), or two: O(log(n)).  The words that spaces make of
+% O(n log n) and O(n + m) are a chain between the first and the ).
+% <LATEX-MATH>: $O(n^2)$, a formula between dollars.
+% RULE-BEGIN algorithm-order
+<ALGORITHM-ORDER>: XCO+ & ([<entity-singular>] or <ordinary-adj>);
+<ALGORITHM-ORDER-NESTED>: XCO+ & XCO+ & ([<entity-singular>] or <ordinary-adj>);
+log.mth lg.mth ln.mth n.mth m.mth k.mth "+.mth": XCO- & XCO+;
+").mth": XCO-;
+<LATEX-MATH>: [<entity-singular>] or <ordinary-adj>;
+% RULE-END algorithm-order
+
 % Using backtic.x and backtic.y in the above definitions multiplies the
 % number of linkages by 2^(number of backtics). So it is treated as a
 % single item, below.
@@ -13378,6 +13587,12 @@ RIGHT-WALL: RW- or ({@Xca-} & [[Xc-]]);
   or (Xca- & Xc-)
   or Xi-
   or <sent-split>;
+
+% linkgram (28 December 2026): a colon at the end of a sentence, before a
+% list or a quotation: "Systems must have the following properties:"
+% RULE-BEGIN final-colon
+":.e": Xp- & RW+;
+% RULE-END final-colon
 
 % Question marks: Optional RW: "Is this a test?" she asked.
 "!" "?" ‽ ؟ ？ ！ :

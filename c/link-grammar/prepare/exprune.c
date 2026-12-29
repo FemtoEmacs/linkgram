@@ -15,6 +15,7 @@
 
 #include "api-structures.h"              // for Sentence_s
 #include "connectors.h"
+#include "native-token-data.h"
 #include "dict-common/dict-structures.h" // expression_stringify
 #include "dict-common/dict-utils.h"      // size_of_expression
 #include "print/print-util.h"            // dyn_str functions
@@ -384,6 +385,7 @@ static void insert_connectors(exprune_context *ctxt, int w, Exp * e, int dir)
 
 static char *print_expression_sizes(Sentence sent)
 {
+	lg_nt_word_views(sent); /* L-2.15g: C reads the words */
 	X_node * x;
 	size_t w, size;
 	dyn_str *e = dyn_str_new();
@@ -403,6 +405,7 @@ static char *print_expression_sizes(Sentence sent)
 
 static void print_expression_disjunct_count(Sentence sent)
 {
+	lg_nt_word_views(sent); /* L-2.15g: C reads the words */
 	uint64_t dcnt, t = 0;
 
 	for (WordIdx i = 0; i < sent->length; i++)
@@ -429,6 +432,7 @@ int expression_prune_prepare(Sentence sent, Parse_Options opts)
 {
  exprune_passes = exprune_deleted = 0;
  if (lisp_exprune) return lisp_exprune(sent, opts);
+ if (!lg_nt_x_views(sent)) return 0; /* L-2.15d: C prunes its copies */
  for (WordIdx w=0; w<sent->length; w++)
   for (X_node *x=sent->word[w].x; x; x=x->next)
    set_connector_farthest_word(x->exp, (int)w, (int)sent->length, opts);
@@ -839,6 +843,7 @@ static void ep_dump_exp(dyn_str *out,const Exp *e)
 link_public_api(char *) lg_ep_dump(Sentence);
 char *lg_ep_dump(Sentence s)
 {
+ lg_nt_x_views(s); /* L-2.15d */
  dyn_str *out=dyn_str_new();
  for(WordIdx w=0;w<s->length;w++) {
   append_string(out,"word %zu optional=%d",(size_t)w,s->word[w].optional);

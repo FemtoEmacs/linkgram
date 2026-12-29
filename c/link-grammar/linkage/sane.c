@@ -10,7 +10,8 @@
 /*                                                                       */
 /*************************************************************************/
 
-#include "api-structures.h"             // Sentence_s
+#include "api-structures.h"
+#include "native-token-data.h"             // Sentence_s
 #include "api-types.h"
 #include "dict-common/regex-morph.h"    // match_regex
 #include "connectors.h"                 // MAX_SENTENCE
@@ -304,6 +305,8 @@ static size_t num_islands(const Linkage lkg, const Gword **wg_path)
 #define D_SLM 8
 bool sane_linkage_morphism(Sentence sent, Linkage lkg, Parse_Options opts)
 {
+	lg_nt_word_views(sent); /* L-2.15g: C reads the words */
+	lg_lk_views(lkg); /* L-2.15e: C reads the linkage */
 	Wrdgr_pathpos *wp_new = NULL;
 	Wrdgr_pathpos *wp_old = NULL;
 	Wrdgr_pathpos *wpp = NULL;
@@ -314,7 +317,7 @@ bool sane_linkage_morphism(Sentence sent, Linkage lkg, Parse_Options opts)
 	bool match_found = true; /* if all the words are null - it's still a match */
 	Gword **lwg_path = NULL;
 
-	Dictionary afdict = sent->dict->affix_table;       /* for SANEMORPHISM */
+	Dictionary afdict = lg_ap_views(sent->dict->affix_table); /* for SANEMORPHISM */
 	char *const affix_types = alloca(sent->length*2 + 1);   /* affix types */
 	affix_types[0] = '\0';
 

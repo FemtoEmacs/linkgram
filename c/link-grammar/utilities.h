@@ -549,4 +549,8 @@ static inline unsigned int power_of_2_log2(size_t i)
 }
 
 
+/* linkgram, L-2.17c: a stable qsort(), the same on every system. */
+void lg_qsort(void *base, size_t n, size_t size,
+              int (*compare)(const void *, const void *));
+
 #endif /* _LINK_GRAMMAR_UTILITIES_H_ */

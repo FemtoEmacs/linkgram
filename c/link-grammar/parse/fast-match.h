@@ -36,6 +36,10 @@ struct Match_node_struct
 typedef struct fast_matcher_s fast_matcher_t;
 struct fast_matcher_s
 {
+	Sentence sent;
+	bool failed;
+	bool native_storage, native_c_access;
+	void *verification; /* Test-only comparison storage. */
 	size_t size;
 	unsigned int *l_table_size;  /* the sizes of the hash tables */
 	unsigned int *r_table_size;
@@ -57,11 +61,15 @@ void free_fast_matcher(Sentence sent, fast_matcher_t*);
 size_t form_match_list(fast_matcher_t *, int, Connector *, int, Connector *,
                        int, match_list_cache *, match_list_cache *);
 
+Disjunct *lg_fm_storage_element(fast_matcher_t *,size_t);
+void lg_fm_storage_pop(fast_matcher_t *,size_t);
+
 /**
  * Return the match-list element at the given index.
  */
 static inline Disjunct *get_match_list_element(fast_matcher_t *ctxt, size_t mli)
 {
+	if(ctxt->native_storage && !ctxt->native_c_access)return lg_fm_storage_element(ctxt,mli);
 	return ctxt->match_list[mli];
 }
 
@@ -70,6 +78,7 @@ static inline Disjunct *get_match_list_element(fast_matcher_t *ctxt, size_t mli)
  */
 static inline void pop_match_list(fast_matcher_t *ctxt, size_t match_list_last)
 {
+	if(ctxt->native_storage && !ctxt->native_c_access)lg_fm_storage_pop(ctxt,match_list_last);
 	ctxt->match_list_end = match_list_last;
 #ifdef VERIFY_MATCH_LIST
 	if (verbosity_level(9))

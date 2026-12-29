@@ -22,6 +22,9 @@
 # the oracle.
 
 SBCL ?= sbcl
+# Native connector DAGs for the largest corpus sentences can exceed 1 GiB.
+# This is an address-space ceiling, not an up-front allocation.
+SBCL_FLAGS ?= --dynamic-space-size 4096
 CC ?= cc
 UNAME := $(shell uname -s)
 
@@ -51,7 +54,12 @@ LG_CFLAGS = -fPIC -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE $(LOCALE) \
   -Drand_r=lg_rand_r -DTLS=_Thread_local -DHAVE_PTHREAD=1 -DDICTIONARY_DIR=\"/nonexistent\" \
   -DPACKAGE_VERSION=\"5.13.2\" -DVERSION=\"5.13.2\" -Ic/link-grammar -Ic
 
-SRCS = c/link-grammar/config.c \
+SRCS = c/link-grammar/native-sentence-data.c \
+	c/link-grammar/native-linkage-data.c \
+	c/link-grammar/native-disjunct-data.c \
+	c/link-grammar/native-token-data.c \
+	c/link-grammar/dict-common/native-dictionary.c \
+	c/link-grammar/config.c \
 	c/link-grammar/connectors.c \
 	c/link-grammar/dict-common/dialect.c \
 	c/link-grammar/dict-common/dict-affix-impl.c \
@@ -115,7 +123,7 @@ SRCS = c/link-grammar/config.c \
 
 OBJS = $(patsubst c/%.c,build/obj/%.o,$(SRCS))
 
-.PHONY: all check check-rules clean
+.PHONY: all check check-rules check-oracle clean
 
 # No built-in rules: pp_lexer.c is already generated, and make must not try
 # to run lex on pp_lexer.l when the .l looks newer (after a copy or a clone).
@@ -134,31 +142,80 @@ $(LIB): $(OBJS)
 	$(CC) $(SHARED) -o $@ $(OBJS) -lpthread -lm $(PLATFORM_LIBS)
 
 build/cl-ppcre.stamp: src/load-ppcre.lisp $(wildcard vendor/cl-ppcre/*.lisp)
-	$(SBCL) --non-interactive --load src/load-ppcre.lisp
+	$(SBCL) $(SBCL_FLAGS) --non-interactive --load src/load-ppcre.lisp
 	@touch $@
 
 # An SBCL program with the library and the parser loaded: Chezweb runs it
 # without needing sbcl on its PATH.  It finds the library and data/ where
 # make built them: move the folder, run make again.
-build/linkgram-rasp: Makefile VERSION $(LIB) build/cl-ppcre.stamp src/load-ppcre.lisp src/regex-file.lisp src/lg.lisp src/dict.lisp src/disjuncts.lisp src/tokenize.lisp src/wordgraph.lisp src/lookup-exprs.lisp src/exprune.lisp src/rasp-format.lisp
+build/linkgram-rasp: Makefile VERSION $(LIB) build/cl-ppcre.stamp src/load-ppcre.lisp src/regex-file.lisp src/lg.lisp src/sentence-storage.lisp src/dictionary-types.lisp src/dict.lisp src/disjuncts.lisp src/tokenize.lisp src/wordgraph.lisp src/lookup-exprs.lisp src/condesc.lisp src/exprune.lisp src/prune-access.lisp src/disjunct-storage.lisp src/power-prune.lisp src/rule-access.lisp src/pp-rules.lisp src/pruning.lisp src/storage.lisp src/dictionary-storage.lisp src/word-index.lisp src/dictionary-records.lisp src/token-data.lisp src/count.lisp src/fast-match.lisp src/extract-links.lisp src/linkage-access.lisp src/linkage-storage.lisp src/post-process.lisp src/pp-lexer.lisp src/pp-starts.lisp src/constituents.lisp src/native-disjuncts.lisp src/native-prune.lisp src/native-parse.lisp src/native-linkage.lisp src/word-patterns.lisp src/parse-loop.lisp src/lisp-sentence.lisp src/rasp-format.lisp src/added-rules.lisp
 	rm -f $@
-	$(SBCL) --non-interactive --load src/lg.lisp --load src/rasp-format.lisp \
+	$(SBCL) $(SBCL_FLAGS) --non-interactive --load src/lg.lisp --load src/rasp-format.lisp \
 	  --eval '(sb-ext:save-lisp-and-die "build/linkgram-rasp" :executable t :save-runtime-options t :toplevel (function linkgram::rasp-main))'
 
+# Whole parses against Link Grammar's C (tests/oracle-test.lisp): the C
+# library alone, no Lisp installed, writes each sentence's counts, costs,
+# links and trees; linkgram, with every Lisp module on, must write the same.
+# Slow on long sentences, hence not part of check:
+#   make check-oracle ORACLE_SENTENCES=tests/token-sentences.txt
+ORACLE_SENTENCES ?= tests/judge-sentences.txt
+build/lg-oracle: tests/c/lg-oracle.c $(LIB)
+	$(CC) $(CFLAGS) -Ic tests/c/lg-oracle.c -o $@ -Lbuild -llinkgram -Wl,-rpath,$(CURDIR)/build
+
+check-oracle: all build/lg-oracle
+	$(SBCL) $(SBCL_FLAGS) --script tests/oracle-test.lisp $(ORACLE_SENTENCES)
+
 check-rules: all
-	$(SBCL) --script scripts/check-rules.lisp
+	$(SBCL) $(SBCL_FLAGS) --script scripts/check-rules.lisp
 
 check: all check-rules
-	$(SBCL) --script tests/ppcre-tests.lisp
-	$(SBCL) --script tests/regex-vs-pcre2.lisp
-	$(SBCL) --script tests/dict-test.lisp
-	$(SBCL) --script tests/disjunct-test.lisp
-	$(SBCL) --script tests/token-test.lisp
-	$(SBCL) --script tests/exprune-test.lisp
-	$(SBCL) --script tests/judge-test.lisp
-	$(SBCL) --script tests/rhetorical-that.lisp
-	$(SBCL) --script tests/diagnostics.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/ppcre-tests.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/regex-vs-pcre2.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/dict-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/merge-sort-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/stable-sort-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/dictionary-records-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/word-patterns-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/dictionary-storage-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/word-index-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/condesc-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/token-data-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/sentence-expressions-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/linkage-contents-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/token-records-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/word-copies-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/parse-queries-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/pattern-chains-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/lisp-sentence-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/disjunct-storage-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/native-pack-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/native-prune-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/native-parse-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/native-linkage-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/parse-loop-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/parse-views-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/lisp-result-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/linkage-storage-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/sentence-storage-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/disjunct-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/token-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/exprune-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/pruning-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/power-prune-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/count-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/fast-match-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/extract-links-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/pp-lexer-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/pp-starts-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/pp-rules-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/post-process-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/constituents-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/storage-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/judge-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/rhetorical-that.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/diagnostics.lisp
 	sh tests/rasp-format.sh
+	sh tests/added-rules.sh
 
 clean:
 	rm -rf build

@@ -18,6 +18,7 @@
 
 unsigned int pp_and_power_prune(Sentence, Tracon_sharing *,  unsigned int,
                               Parse_Options, unsigned int *[2]);
+bool lg_power_test_mode(void);
 bool optional_gap_collapse(Sentence, int, int);
 
 #endif /* _PRUNE_H */

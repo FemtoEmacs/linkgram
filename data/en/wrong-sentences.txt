@@ -1,0 +1,2 @@
+# Wrong sentences that a rule added with C-x a must not let in unseen: one a
+# line.  When a rule would make one of them acceptable, C-x a shows it.

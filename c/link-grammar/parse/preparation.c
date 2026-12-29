@@ -11,6 +11,7 @@
 /*************************************************************************/
 
 #include "api-structures.h"
+#include "native-token-data.h"
 #include "prepare/build-disjuncts.h"
 #include "connectors.h"
 #include "dict-common/dict-common.h"    // Dictionary_s
@@ -95,6 +96,7 @@ void gword_record_in_connector(Sentence sent)
 static void build_sentence_disjuncts(Sentence sent, float cost_cutoff,
                                      Parse_Options opts)
 {
+	lg_nt_x_views(sent); /* L-2.15d */
 	sent->Disjunct_pool = pool_new(__func__, "Disjunct",
 	                   /*num_elements*/2048, sizeof(Disjunct),
 	                   /*zero_out*/false, /*align*/false, /*exact*/false);
@@ -137,6 +139,7 @@ static void build_sentence_disjuncts(Sentence sent, float cost_cutoff,
 static void create_wildcard_word_disjunct_list(Sentence sent,
                                                Parse_Options opts)
 {
+	lg_nt_word_views(sent); /* L-2.15g: C reads the words */
 	if (opts->verbosity >= D_USER_TIMES)
 		prt_error("#### Creating a wild-card word disjunct list\n");
 

@@ -11,7 +11,10 @@
 /*                                                                       */
 /*************************************************************************/
 
+#include <limits.h>
 #include "api-structures.h"
+#include "native-sentence-data.h"
+#include "native-token-data.h"
 #include "dict-common/dict-common.h"
 #include "dict-common/dict-utils.h"
 #include "disjunct-utils.h"             // free_sentence_disjuncts
@@ -75,11 +78,14 @@ Sentence sentence_create(const char *input_string, Dictionary dict)
 	if (NULL != min_len_multi_pruning)
 		sent->min_len_multi_pruning = atoi(min_len_multi_pruning+1);
 
+	if(!lg_so_sentence_new(sent)){sentence_delete(sent);return NULL;}
 	return sent;
 }
 
-int sentence_split(Sentence sent, Parse_Options opts)
+static int sentence_split_c(Sentence sent, Parse_Options opts)
 {
+	sent->dict->native_dictionary_error = false;
+	if (!lg_md_publish(sent->dict)) return -1;
 	/* 0 == global_rand_state denotes "repeatable rand".
 	 * If non-zero, set it here so that anysplit can use it.
 	 */
@@ -90,7 +96,7 @@ int sentence_split(Sentence sent, Parse_Options opts)
 	}
 
 	/* Tokenize */
-	if (!separate_sentence(sent, opts))
+	if (!separate_sentence(sent, opts) || sent->dict->native_dictionary_error)
 	{
 		return -1;
 	}
@@ -102,12 +108,12 @@ int sentence_split(Sentence sent, Parse_Options opts)
 	/* Flatten the word graph created by separate_sentence() to a
 	 * 2D-word-array which is compatible to the current parsers. */
 	flatten_wordgraph(sent, opts);
-	if (sent->lisp_tokenizer_error) return -1;
+	if (sent->lisp_tokenizer_error || sent->dict->native_dictionary_error) return -1;
 
 	/* This may fail if UNKNOWN_WORD is needed, but is not defined in
 	 * the dictionary. In that case, warnings for the unknown word were
 	 * already printed. */
-	if (!build_sentence_expressions(sent, opts))
+	if (!build_sentence_expressions(sent, opts) || sent->dict->native_dictionary_error)
 	{
 		err_ctxt ec = { sent };
 		err_msgc(&ec, lg_Error,
@@ -116,6 +122,7 @@ int sentence_split(Sentence sent, Parse_Options opts)
 		return -2;
 	}
 
+	if (!lg_nt_adopt(sent)) return -1;
 	if (verbosity >= D_USER_TIMES)
 		prt_error("#### Finished tokenizing (%zu tokens)\n", sent->length);
 	return 0;
@@ -124,6 +131,8 @@ int sentence_split(Sentence sent, Parse_Options opts)
 void sentence_delete(Sentence sent)
 {
 	if (!sent) return;
+	lg_so_sentence_action(sent,4);
+	lg_nt_release(sent);
 	sat_sentence_delete(sent);
 	free_sentence_disjuncts(sent, /*categories_too*/true);
 	free_words(sent);
@@ -169,41 +178,53 @@ void sentence_delete(Sentence sent)
 		free(sent->wildcard_word_dc_memblock);
 	}
 
+	lg_so_sentence_release(sent);
 	free(sent);
 }
 
 int sentence_length(Sentence sent)
 {
+	if(sent && sent->native_sentence)return lg_so_sentence_get(sent,0);
+
 	if (!sent) return 0;
 	return sent->length;
 }
 
 int sentence_null_count(Sentence sent)
 {
+	if(sent && sent->native_sentence)return lg_so_sentence_get(sent,5);
+
 	if (!sent) return 0;
 	return (int)sent->null_count;
 }
 
 int sentence_num_linkages_found(Sentence sent)
 {
+	if(sent && sent->native_sentence)return lg_so_sentence_get(sent,1);
+
 	if (!sent) return 0;
 	return sent->num_linkages_found;
 }
 
 int sentence_num_valid_linkages(Sentence sent)
 {
+	if(sent && sent->native_sentence)return lg_so_sentence_get(sent,4);
+
 	if (!sent) return 0;
 	return sent->num_valid_linkages;
 }
 
 int sentence_num_linkages_post_processed(Sentence sent)
 {
+	if(sent && sent->native_sentence)return lg_so_sentence_get(sent,3);
+
 	if (!sent) return 0;
 	return sent->num_linkages_post_processed;
 }
 
 int sentence_num_violations(Sentence sent, LinkageIdx i)
 {
+	if(sent && sent->native_sentence)return i>(unsigned int)(INT_MAX/3)||i>=(size_t)lg_so_sentence_get(sent,2)?0:lg_so_linkage_value(sent,i,0);
 	if (!sent) return 0;
 
 	if (!sent->lnkages) return 0;
@@ -213,6 +234,7 @@ int sentence_num_violations(Sentence sent, LinkageIdx i)
 
 float sentence_disjunct_cost(Sentence sent, LinkageIdx i)
 {
+	if(sent && sent->native_sentence)return i>(unsigned int)(INT_MAX/3)||i>=(size_t)lg_so_sentence_get(sent,2)?0.0f:lg_so_linkage_cost(sent,i);
 	if (!sent) return 0.0;
 
 	if (!sent->lnkages) return 0.0;
@@ -222,6 +244,7 @@ float sentence_disjunct_cost(Sentence sent, LinkageIdx i)
 
 int sentence_link_cost(Sentence sent, LinkageIdx i)
 {
+	if(sent && sent->native_sentence)return i>(unsigned int)(INT_MAX/3)||i>=(size_t)lg_so_sentence_get(sent,2)?0:lg_so_linkage_value(sent,i,2);
 	if (!sent) return 0;
 
 	if (!sent->lnkages) return 0;
@@ -229,8 +252,13 @@ int sentence_link_cost(Sentence sent, LinkageIdx i)
 	return sent->lnkages[i].lifo.link_cost;
 }
 
-int sentence_parse(Sentence sent, Parse_Options opts)
+static int sentence_parse_c(Sentence sent, Parse_Options opts)
 {
+	sent->lisp_post_process_error = false;
+	sent->lisp_extraction_error = false;
+	sent->lisp_fast_match_error = false;
+	sent->lisp_count_error = false;
+	sent->lisp_power_prune_error = false;
 	Dictionary dict = sent->dict;
 	if (IS_GENERATION(dict))
 	{
@@ -255,6 +283,8 @@ int sentence_parse(Sentence sent, Parse_Options opts)
 		opts->max_disjuncts = dict->default_max_disjuncts;
 
 	sent->num_valid_linkages = 0;
+	if (sent->lisp_tokenizer_error) return -1;
+	if (sent->length && dict->native_dictionary_error) return -1;
 
 	/* If the sentence has not yet been split, do so now.
 	 * This is for backwards compatibility, for existing programs
@@ -300,6 +330,7 @@ int sentence_parse(Sentence sent, Parse_Options opts)
 	{
 		classic_parse(sent, opts);
 	}
+	if (sent->lisp_power_prune_error || sent->lisp_count_error || sent->lisp_fast_match_error || sent->lisp_extraction_error || sent->lisp_post_process_error) return -3;
 	print_time(opts, "Finished parse");
 
 	if ((verbosity > 0) && !IS_GENERATION(sent->dict) &&
@@ -312,3 +343,25 @@ int sentence_parse(Sentence sent, Parse_Options opts)
 	}
 	return sent->num_valid_linkages;
 }
+
+int sentence_split(Sentence s,Parse_Options o){if(!s||!o)return -1;if(s->native_sentence)return lg_so_split(s,o);lg_so_option_publish(o);return o->native_option_error?-1:sentence_split_c(s,o);}
+int sentence_parse(Sentence s,Parse_Options o){
+ if(!s||!o)return -3;if(s->native_sentence)return lg_so_parse(s,o);
+ lg_so_option_publish(o);if(o->native_option_error)return -3;
+ int code=sentence_parse_c(s,o);if(o->native_option_error)return -3;
+ lg_so_option_changed(o,1);lg_so_option_changed(o,16);return code;
+}
+link_public_api(int) lg_so_parse_c(Sentence,Parse_Options);
+int lg_so_parse_c(Sentence s,Parse_Options o){
+ bool sn=s->native_sentence,on=o->native_options;Resources r=o->resources;Parse_Options ro=r->native_option;
+ if(sn && !lg_so_sentence_action(s,1))return -3;
+ if(on){lg_so_option_publish(o);if(o->native_option_error)return -3;}
+ s->native_sentence=false;o->native_options=false;r->native_option=NULL;
+ bool old_shadow=lg_so_rand_shadow(true);int code=sentence_parse_c(s,o);lg_so_rand_shadow(old_shadow);
+ s->native_sentence=sn;o->native_options=on;r->native_option=ro;
+ if(sn)lg_so_sentence_action(s,2);
+ if(on){lg_so_option_changed(o,1);lg_so_option_changed(o,16);lg_so_resource(r,7);}
+ return code;
+}
+link_public_api(int) lg_so_split_c(Sentence,Parse_Options);
+int lg_so_split_c(Sentence s,Parse_Options o){return sentence_split_c(s,o);}

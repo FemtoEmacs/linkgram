@@ -33,7 +33,8 @@
   ;; Exercise both readers and tokenization paths against the same grammar.
   ;; Regex callbacks remain Lisp's, as in the other C-oracle comparisons.
   (dolist (mode '(nil t))
-    (setf *lisp-dictionary* mode *lisp-tokenizer* mode *lisp-disjuncts* mode)
+    (setf *lisp-dictionary* mode *lisp-tokenizer* mode *lisp-disjuncts* mode
+          *lisp-expression-prune* mode *lisp-power-prune* mode *lisp-pruning* mode *lisp-count* mode *lisp-fast-match* mode *lisp-extraction* mode *lisp-post-process* mode *lisp-constituents* mode)
     (open-dictionary)
     (unwind-protect
          (dolist (test *rhetorical-cases*)

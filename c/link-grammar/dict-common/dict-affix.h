@@ -69,7 +69,7 @@ typedef enum {
 static const char * const afdict_classname[] =
 	{AFDICT_CLASSNAMES1 AFDICT_CLASSNAMES2};
 
-#define AFCLASS(afdict, class) (&afdict->afdict_class[class])
+#define AFCLASS(afdict, class) (&lg_ap_views(afdict)->afdict_class[class])
 
 Afdict_class * afdict_find(Dictionary, const char *, bool);
 

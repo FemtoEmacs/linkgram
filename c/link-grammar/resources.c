@@ -40,6 +40,7 @@ int getrusage(int who, struct rusage *rusage);
 
 #include "api-structures.h"
 #include "resources.h"
+#include "native-sentence-data.h"
 #include "utilities.h"
 
 #define MAX_PARSE_TIME_UNLIMITED -1
@@ -63,6 +64,7 @@ Resources resources_create(void)
 	double now;
 
 	r = (Resources) xalloc(sizeof(struct Resources_s));
+	r->native_option=NULL;
 	r->max_parse_time = MAX_PARSE_TIME_UNLIMITED;
 	now = current_usage_time();
 	r->when_created = now;
@@ -84,6 +86,8 @@ void resources_delete(Resources r)
 
 void resources_reset(Resources r)
 {
+	if(r->native_option){lg_so_resource(r,0);return;}
+
 	r->when_last_called = r->time_when_parse_started = current_usage_time();
 	r->space_when_parse_started = get_space_in_use();
 	r->timer_expired = false;
@@ -99,11 +103,15 @@ static void resources_reset_time(Resources r)
 
 void resources_reset_space(Resources r)
 {
+	if(r->native_option){lg_so_resource(r,1);return;}
+
 	r->space_when_parse_started = get_space_in_use();
 }
 
 bool resources_exhausted(Resources r)
 {
+	if(r->native_option){return lg_so_resource(r,4);}
+
 	if (!r->timer_expired && !resources_timer_expired(r)) return false;
 
 	if (!r->timer_expired && (verbosity_level(D_USER_TIMES)))
@@ -134,6 +142,8 @@ bool resources_exhausted(Resources r)
 
 bool resources_timer_expired(Resources r)
 {
+	if(r->native_option){return lg_so_resource(r,2);}
+
 	if (r->max_parse_time == MAX_PARSE_TIME_UNLIMITED) return false;
 	else return (r->timer_expired ||
 	     (current_usage_time() - r->time_when_parse_started > r->max_parse_time));
@@ -141,6 +151,8 @@ bool resources_timer_expired(Resources r)
 
 bool resources_memory_exhausted(Resources r)
 {
+	if(r->native_option){return lg_so_resource(r,3);}
+
 	if (r->max_memory == MAX_MEMORY_UNLIMITED) return false;
 	else return (r->memory_exhausted || (get_space_in_use() > r->max_memory));
 }
@@ -188,17 +200,24 @@ static void resources_print_total_space(int verbosity_opt, Resources r)
 
 void print_time(Parse_Options opts, const char *fmt, ...)
 {
+	if(opts->resources->native_option)lg_so_resource(opts->resources,5);
+
 	if (verbosity < D_USER_TIMES) return;
 	va_list args;
 
 	va_start(args, fmt);
 	resources_print_time(opts->resources, fmt, args);
 	va_end(args);
+	if(opts->resources->native_option)lg_so_resource(opts->resources,6);
 }
 
 void parse_options_print_total_time(Parse_Options opts)
 {
+	if(opts->resources->native_option)lg_so_resource(opts->resources,5);
+
 	resources_print_total_time(opts->verbosity, opts->resources);
+
+	if(opts->resources->native_option)lg_so_resource(opts->resources,6);
 }
 
 void print_total_space(Parse_Options opts)
@@ -206,3 +225,6 @@ void print_total_space(Parse_Options opts)
 	resources_print_total_space(opts->verbosity, opts->resources);
 }
 
+
+link_public_api(double) lg_so_clock(void);
+double lg_so_clock(void){return current_usage_time();}

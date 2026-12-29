@@ -1,0 +1,167 @@
+;;;; L-2.10: exact fast-matcher tables, candidates and flag side effects.
+;;;; sbcl --script tests/fast-match-test.lisp [one-sentence-per-line corpus]
+(load (merge-pathnames "../src/lg.lisp" *load-truename*))
+(in-package #:linkgram)
+;; L-2.16e: this test checks the parse that a C sentence drives (the
+;; components through C's entry points), not PARSE's sentence with no C
+;; sentence (tests/lisp-sentence-test.lisp)
+(setf *lisp-sentence-parse* nil)
+;; This test is about the translation on C's copies of the records, which C
+;; compares with its own; tests/native-parse-test.lisp covers the parse on
+;; the native records (L-2.14s).
+(setf *lisp-native-parse* nil)
+(defsap %fm-verify "lg_fm_verify" sb-alien:void (on sb-alien:int))
+(defsap %fm-reset-stats "lg_fm_reset_stats" sb-alien:void)
+(defsap %fm-stat "lg_fm_stat" sb-alien:unsigned-long-long (field sb-alien:int))
+(defsap %fm-extracting "lg_fm_extracting" sb-alien:int (c :sap))
+(defsap %fm-element "lg_fm_element" sb-sys:system-area-pointer (c :sap) (i sb-alien:unsigned-long-long))
+(defsap %fm-alt-oracle "lg_fm_alt_oracle" sb-alien:int (a :sap) (b :sap))
+(defsap %fm-fixture "lg_fm_fixture" sb-sys:system-area-pointer)
+(defsap %fm-fixture-connector "lg_fm_fixture_connector" sb-sys:system-area-pointer (f :sap) (i sb-alien:int))
+(defsap %fm-fixture-free "lg_fm_fixture_free" sb-alien:void (f :sap))
+(defsap %fm-raw-count "sentence_num_linkages_found" sb-alien:int (s :sap))
+(defvar *fm-checks* 0)
+(defun fm-check (ok message)
+  (incf *fm-checks*) (unless ok (error "Fast-matcher test: ~A" message)))
+(defun fm-select (enabled &optional (verify enabled) (build t) (form t))
+  (let ((*lisp-fast-match* enabled) (*fast-match-build-in-lisp* build) (*fast-match-form-in-lisp* form))
+    (install-fast-match))
+  (%fm-verify (if verify 1 0)))
+(defun fm-signature (text)
+  (let ((s (%sentence-create text *dictionary*)))
+    (unwind-protect
+        (let* ((code (%sentence-parse s *options*)) (timed (/= 0 (%timer-expired *options*)))
+               (r (when (plusp code) (linkage-result s text code (%null-count s) timed))))
+          (fm-check (not timed) (format nil "Timeout: ~S" text))
+          (fm-check (>= code 0) (format nil "Parser error: ~S" text))
+          (list code (%fm-raw-count s) (%null-count s)
+                (when r (list (coerce (result-words r) 'list) (result-tree r)
+                              (mapcar (lambda (l) (list (link-label l) (link-left l) (link-right l))) (result-links r))))))
+      (%sentence-delete s)
+      (fm-check (zerop (hash-table-count *fast-match-states*)) "Matcher state released"))))
+(open-dictionary)
+;; Alternative compatibility is checked independently of connector spelling.
+;; The fixture includes different first origins and merged origin sets.
+(let* ((fixture (%fm-fixture)) (s (%sentence-create "fixture" *dictionary*))
+       (state (make-fm-state :sent s)) (rejected 0))
+  (unwind-protect
+      (dotimes (i 10) (dotimes (j 10)
+        (let* ((a (%fm-fixture-connector fixture i)) (b (%fm-fixture-connector fixture j))
+               (ca (make-fm-connector :origins
+                     (loop for p = (%fm-origins a) then (%fm-origin-next p) until (null-sap p) collect (%fm-origin-word p))))
+               (cb (make-fm-connector :origins
+                     (loop for p = (%fm-origins b) then (%fm-origin-next p) until (null-sap p) collect (%fm-origin-word p))))
+               (expected (plusp (%fm-alt-oracle a b)))
+               (actual (fm-alternative-p state ca cb (cons nil nil))))
+          (unless expected (incf rejected))
+          (fm-check (eq expected (not (null actual))) (list :origins i j)))))
+    (%sentence-delete s) (%fm-fixture-free fixture))
+  (fm-check (plusp rejected) "Incompatible nested alternatives exercised")
+  (format t "Wordgraph origins: 100 exact C comparisons, ~D incompatible pairs~%" rejected))
+(%fm-reset-stats)
+(let* ((file (or (second sb-ext:*posix-argv*) (namestring (merge-pathnames "tests/judge-sentences.txt" *root*))))
+       (sentences (with-open-file (in file :external-format :utf-8)
+                    (loop for text = (read-line in nil nil) while text unless (zerop (length text)) collect text)))
+       (start (get-internal-real-time)))
+  (dolist (config '(:complete :nulls :islands))
+    (%set-min-null *options* (if (eq config :complete) 0 1))
+    (%set-max-null *options* (if (eq config :complete) 0 2))
+    (%set-islands *options* (if (eq config :islands) 1 0))
+    (loop for text in sentences for i from 1 do
+      (let ((a (progn (fm-select nil) (fm-signature text)))
+            (b (progn (fm-select t) (fm-signature text))))
+        (fm-check (equal a b) (format nil "Count, tree or relations differ: ~S" text)))
+      (when (zerop (mod i 250))
+        (format t "Fast matching ~A: ~D/~D~%" config i (length sentences)) (finish-output)))
+    (format t "Fast matching ~A: ~D full parse comparisons~%" config (length sentences)) (finish-output))
+  (fm-check (zerop (%fm-stat 6)) "No table/list/flag differences")
+  (fm-check (plusp (%fm-stat 4)) "Table layout and ordering compared with C")
+  (fm-check (plusp (%fm-stat 5)) "Every candidate list compared with C")
+  (dotimes (mask 4) (fm-check (plusp (%fm-stat (+ 7 mask))) (list :cache-case mask)))
+  (fm-check (plusp (%fm-stat 11)) "Nonzero cached right indices exercised")
+  (format t "Fast matching: ~D table builds and ~D lists/flag states exactly match C, ~,1F seconds~%"
+          (%fm-stat 4) (%fm-stat 5) (/ (- (get-internal-real-time) start) internal-time-units-per-second))
+  (format t "Cache modes none/left/right/both: ~D/~D/~D/~D; nonzero right indices ~D~%"
+          (%fm-stat 7) (%fm-stat 8) (%fm-stat 9) (%fm-stat 10) (%fm-stat 11)))
+(%set-min-null *options* 0) (%set-max-null *options* 0) (%set-islands *options* 0)
+;; Build and search can each be switched independently to the C oracle.
+(dolist (text '("The cats ran." "Do you not wish to know?" "John didn't see (a mouse)."
+                "I saw (\"12ft\") and [2]." "The man who came and the woman left."
+                "Kelvin can't read BRCA1-positive."))
+  (let ((reference (progn (fm-select nil) (fm-signature text))))
+    (dolist (mode '((t nil) (nil t) (t t)))
+      (fm-select t t (first mode) (second mode))
+      (fm-check (equal reference (fm-signature text)) (list :mixed mode text)))))
+(format t "Independent C/Lisp table construction and candidate selection agree~%")
+;; Corrupt a table after construction. The test must fail before counting.
+(let ((saved (symbol-function 'build-fast-matcher)) (changed nil))
+  (unwind-protect
+      (progn
+        (fm-select t) (%fm-reset-stats)
+        (setf (symbol-function 'build-fast-matcher)
+              (lambda (c s ncu)
+                (prog1 (funcall saved c s ncu)
+                  (block mutate
+                    (dotimes (w (%wg-length s)) (dotimes (dir 2) (dotimes (h (%fm-size c w dir))
+                      (unless (fm-null-p (%fm-head c w dir h))
+                        (%fm-set-head c w dir h +null+) (setf changed t) (return-from mutate)))))))))
+        (let* ((r (parse "The cats ran." :partial t :diagnostics t))
+               (code (second (assoc "parser-code" (result-diagnostics r) :test #'string=))))
+          (fm-check changed "Table mutation ran")
+          (fm-check (and (string= code "-3") (= (%fm-stat 6) 1) (zerop (%fm-stat 3)))
+                    "Table mutation detected before candidate selection")))
+    (setf (symbol-function 'build-fast-matcher) saved)))
+;; Change a returned candidate's flag without changing the candidate list.
+(let ((saved (symbol-function 'form-fast-match-list)) (changed nil))
+  (unwind-protect
+      (progn
+        (fm-select t) (%fm-reset-stats)
+        (setf (symbol-function 'form-fast-match-list)
+              (lambda (c &rest args)
+                (let ((front (%fm-end c)))
+                  (prog1 (apply saved c args)
+                    (let ((d (%fm-element c front)))
+                      (unless (or changed (null-sap d))
+                        (%ct-dset d 0 (if (zerop (%ct-dget d 0)) 1 0)) (setf changed t)))))))
+        (let* ((r (parse "The cats ran." :partial t :diagnostics t))
+               (code (second (assoc "parser-code" (result-diagnostics r) :test #'string=))))
+          (fm-check changed "Flag mutation ran")
+          (fm-check (and (string= code "-3") (= (%fm-stat 6) 1)) "Flag mutation detected")))
+    (setf (symbol-function 'form-fast-match-list) saved)))
+(format t "Mutation controls detect changed tables and candidate flags~%")
+;; Fail after native writes during construction, counting (both counters),
+;; and extraction. Each failure must clean up and avoid C/partial retries.
+(dolist (stage '(:build :lisp-count :c-count :extract :lisp-count-deep :c-count-deep :extract-deep))
+  (let* ((name (if (eq stage :build) 'build-fast-matcher 'form-fast-match-list))
+         (saved (symbol-function name)) (errors *fast-match-errors*) (raised 0) (eligible 0))
+    (unwind-protect
+        (progn
+          (fm-select t nil) (%fm-reset-stats)
+          (let ((*lisp-count* (not (member stage '(:c-count :c-count-deep))))) (install-count))
+          (setf (symbol-function name)
+                (lambda (c &rest args)
+                  (prog1 (apply saved c args)
+                    (when (case stage
+                            ((:extract :extract-deep) (plusp (%fm-extracting c)))
+                            ((:lisp-count-deep :c-count-deep) (zerop (%fm-extracting c)))
+                            (t t))
+                      (incf eligible)
+                      (when (>= eligible (if (member stage '(:lisp-count-deep :c-count-deep :extract-deep)) 25 1))
+                        (incf raised) (error "expected fast-matcher stage failure"))))))
+          (let* ((r (parse (if (member stage '(:lisp-count-deep :c-count-deep :extract-deep))
+                              "The man who came and the woman who left saw the cats and dogs."
+                              "The cats ran.") :partial t :diagnostics t))
+                 (code (second (assoc "parser-code" (result-diagnostics r) :test #'string=))))
+            (fm-check (= raised 1) (list :failure-once stage))
+            (fm-check (string= code "-3") (list :parser-error stage))
+            (fm-check (and (zerop (%fm-stat 0)) (= (%fm-stat 1) 1) (zerop (%fm-stat 2)))
+                      (list :no-c-or-partial-retry stage))
+            (fm-check (= (length *fast-match-errors*) (1+ (length errors))) (list :error-recorded stage))
+            (fm-check (zerop (hash-table-count *fast-match-states*)) (list :state-released stage))))
+      (setf (symbol-function name) saved *fast-match-errors* errors)
+      (let ((*lisp-count* t)) (install-count)))))
+(fm-check (null *fast-match-errors*) "No unexpected matcher errors")
+(fm-check (null *count-errors*) "No unexpected counting errors")
+(fm-check (zerop (hash-table-count *fast-match-states*)) "No retained matcher state")
+(fm-select t nil)
+(format t "Fast-matcher tests: ~D checks passed~%" *fm-checks*)

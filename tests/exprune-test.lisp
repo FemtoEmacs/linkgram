@@ -3,6 +3,10 @@
 ;;;; Optional SENTENCES is one sentence per line; default: 7,916 corpus cases.
 (load (merge-pathnames "../src/lg.lisp" *load-truename*))
 (in-package #:linkgram)
+;; L-2.16e: this test checks the parse that a C sentence drives (the
+;; components through C's entry points), not PARSE's sentence with no C
+;; sentence (tests/lisp-sentence-test.lisp)
+(setf *lisp-sentence-parse* nil)
 (defsap %ep-prepare "lg_exprune_prepare" sb-alien:int (s :sap) (o :sap))
 (defsap %ep-dump "lg_ep_dump" sb-sys:system-area-pointer (s :sap))
 (defsap %ep-set-dir "lg_ep_set_dir" sb-alien:void (e :sap) (dir sb-alien:int))
@@ -41,7 +45,10 @@
     c))
 (defun ep-test-empty (s) (%lx-new-exp s +and-type+ +null+))
 (defun ep-test-fixture (s kind)
-  "Synthetic trees test empty AND/OR, sibling rewrites and cost collapse."
+  "Synthetic trees test empty AND/OR, sibling rewrites and cost collapse.
+The trees are C's: the sentence's expressions are copied to C first
+(L-2.15d), and both prunings then read the C copies."
+  (assert (= 1 (%se-x-views-now s)))
   (let* ((*sent* s) (n (%wg-length s)))
     (dotimes (w n)
       (let ((x (%lx-slot s w)))
@@ -136,12 +143,13 @@
     (unwind-protect
          (progn
            (assert (zerop (%test-split s *options*)))
+           (assert (= 1 (%se-x-views-now s))) ; L-2.15d: C copies to read
            (dotimes (w (%wg-length s))
              (loop for x = (%lx-slot s w) then (%lx-xnext x) until (null-sap x) do (collect-desc (%lx-xexp x))))
            (dolist (a descs) (dolist (b descs)
-             (let ((da (make-ep-desc (sb-sys:sap-int a) (%ep-uc a) (%ep-letters a) (%ep-mask a)))
-                   (db (make-ep-desc (sb-sys:sap-int b) (%ep-uc b) (%ep-letters b) (%ep-mask b))))
-               (ep-test-assert (eql (ep-match-p da db) (not (zerop (%ep-match-oracle a b)))) "Encoded connector match"))))
+             (let ((da (cd-from-c a))
+                   (db (cd-from-c b)))
+               (ep-test-assert (eql (cd-match-p da db) (not (zerop (%ep-match-oracle a b)))) "Encoded connector match"))))
            ;; Mutation control: the dump must detect changed connector bounds.
            (ep-test-select t) (assert (= 1 (%ep-prepare s *options*)))
            (let ((e nil))

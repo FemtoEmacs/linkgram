@@ -26,7 +26,7 @@
            #:link #:link-label #:link-left #:link-right
            #:*max-parse-seconds* #:*lisp-regex* #:*regex-matches* #:*patterns*
            #:*lisp-dictionary* #:dump-dictionary #:*lisp-disjuncts* #:dump-disjuncts
-           #:*lisp-expression-prune* #:*lisp-tokenizer* #:*lisp-wordgraph* #:*lisp-flatten* #:*lisp-lookup* #:*linkage-limit*))
+           #:*lisp-storage* #:*lisp-constituents* #:*lisp-post-process* #:*lisp-extraction* #:*lisp-fast-match* #:*lisp-count* #:*lisp-pruning* #:*lisp-power-prune* #:*lisp-expression-prune* #:*lisp-tokenizer* #:*lisp-wordgraph* #:*lisp-flatten* #:*lisp-lookup* #:*lisp-word-index* #:*lisp-condesc* #:*lisp-result* #:*lisp-sentence-expressions* #:*lisp-linkage-contents* #:*lisp-token-records* #:*lisp-word-copies* #:*lisp-parse-queries* #:*lisp-sentence-parse* #:*lisp-pattern-chains* #:*lisp-dictionary-records* #:*lisp-word-patterns* #:*linkage-limit*))
 (in-package #:linkgram)
 
 (declaim (optimize (safety 1) (debug 1) (speed 1)))
@@ -57,10 +57,34 @@ src/lg.lisp or build/linkgram-rasp) sits in."
 
 (sb-alien:define-alien-type utf8 (sb-alien:c-string :external-format :utf-8))
 
+(defvar *c-calls* nil
+  "When tools/c-calls.lisp loads linkgram, a table of the calls into C:
+(C function . calling Lisp function) to the number of calls.")
+
 (defmacro defc (lisp-name c-name result &rest args)
-  `(progn
-     (declaim (inline ,lisp-name))
-     (sb-alien:define-alien-routine (,c-name ,lisp-name) ,result ,@args)))
+  "LISP-NAME calls the C function C-NAME.  Every call from Lisp into C goes
+through a function defined here; tools/c-calls.lisp counts them, with the
+symbol CL-USER::*LINKGRAM-COUNT-C-CALLS* bound to true while it loads."
+  (if (and (boundp (find-symbol "*LINKGRAM-COUNT-C-CALLS*" :cl-user))
+           (symbol-value (find-symbol "*LINKGRAM-COUNT-C-CALLS*" :cl-user)))
+      (let ((raw (intern (concatenate 'string "%C-RAW-" (symbol-name lisp-name)) :linkgram))
+            (vars (mapcar #'first args)))
+        `(progn
+           (sb-alien:define-alien-routine (,c-name ,raw) ,result ,@args)
+           (declaim (notinline ,lisp-name))
+           (defun ,lisp-name ,vars
+             (when *c-calls* (c-call-note ,c-name))
+             (,raw ,@vars))))
+      `(progn
+         (declaim (inline ,lisp-name))
+         (sb-alien:define-alien-routine (,c-name ,lisp-name) ,result ,@args))))
+
+(declaim (ftype (function (string) (values)) c-call-note))
+(defun c-call-note (c-name)
+  "Count a call of C-NAME by the Lisp function that made it."
+  (let ((caller (third (sb-debug:list-backtrace :count 3))))
+    (incf (gethash (cons c-name (if (consp caller) (first caller) caller)) *c-calls* 0)))
+  (values))
 
 (defc %set-data-dir "dictionary_set_data_dir" sb-alien:void (path utf8))
 (defc %dictionary-create "dictionary_create_lang" sb-sys:system-area-pointer (lang utf8))
@@ -74,6 +98,12 @@ src/lg.lisp or build/linkgram-rasp) sits in."
 (defc %timer-expired "parse_options_timer_expired" sb-alien:unsigned-char (o sb-sys:system-area-pointer))
 (defc %sentence-create "sentence_create" sb-sys:system-area-pointer (s utf8) (d sb-sys:system-area-pointer))
 (defc %sentence-parse "sentence_parse" sb-alien:int (s sb-sys:system-area-pointer) (o sb-sys:system-area-pointer))
+(defc %sentence-split "sentence_split" sb-alien:int (s sb-sys:system-area-pointer) (o sb-sys:system-area-pointer))
+(defvar *dictionary* nil "The open dictionary: a C pointer, or NIL.")
+(defvar *options* nil "The parse-options compatibility handle, or NIL; native state is Lisp-owned.")
+(declaim (ftype (function () (values)) ls-prepare))
+(defvar *sentence-facts* nil
+  "The open dictionary's SENTENCE-FACTS (src/lisp-sentence.lisp), or NIL.")
 (defc %sentence-delete "sentence_delete" sb-alien:void (s sb-sys:system-area-pointer))
 (defc %linkage-create "linkage_create" sb-sys:system-area-pointer
   (k sb-alien:int) (s sb-sys:system-area-pointer) (o sb-sys:system-area-pointer))
@@ -113,7 +143,9 @@ library's POSIX regex, as the oracle does.  Read when the dictionary opens.")
   "The scanners of the patterns C compiled, by number (NIL: released).")
 
 (declaim (type fixnum *regex-matches*))
-(defvar *regex-matches* 0 "How many times C asked Lisp to match a pattern.")
+(defvar *regex-matches* 0
+  "How many times Lisp matched a pattern: asked by C, or walking a chain of
+patterns itself (src/tokenize.lisp, L-2.15i).")
 
 (declaim (ftype (function (simple-string fixnum) fixnum) utf8-offset))
 (defun utf8-offset (s k)
@@ -131,11 +163,16 @@ library's POSIX regex, as the oracle does.  Read when the dictionary opens.")
         (1- (fill-pointer *patterns*)))
     (error () -1)))
 
+;; STARTS and ENDS are C's int arrays (regmatch_t offsets), taken as plain
+;; pointers and written with SIGNED-SAP-REF-32: a (* int) alien written with
+;; DEREF had its type resolved at run time, through SBCL's interpreter, and
+;; cost 80% of this callback (L-2.14o).
 (sb-alien::define-alien-callable lg-regex-match sb-alien:int
-    ((n sb-alien:int) (word utf8) (starts (* sb-alien:int)) (ends (* sb-alien:int)) (k sb-alien:int))
+    ((n sb-alien:int) (word utf8) (starts sb-sys:system-area-pointer) (ends sb-sys:system-area-pointer)
+     (k sb-alien:int))
   (handler-case
       (let ((scanner (aref *patterns* n)) (word (coerce word 'simple-string)))
-        (declare (type function scanner))
+        (declare (type function scanner) (type fixnum n k) (type simple-string word))
         (incf *regex-matches*)
         (multiple-value-bind (start end group-starts group-ends) (cl-ppcre:scan scanner word)
           (cond ((null start) 0)
@@ -145,8 +182,8 @@ library's POSIX regex, as the oracle does.  Read when the dictionary opens.")
                                ((and group-starts (<= i (length group-starts)) (aref group-starts (1- i)))
                                 (values (aref group-starts (1- i)) (aref group-ends (1- i))))
                                (t (values nil nil)))
-                       (setf (sb-alien:deref starts i) (if a (utf8-offset word a) -1)
-                             (sb-alien:deref ends i) (if b (utf8-offset word b) -1))))
+                       (setf (sb-sys:signed-sap-ref-32 starts (* 4 i)) (if a (utf8-offset word a) -1)
+                             (sb-sys:signed-sap-ref-32 ends (* 4 i)) (if b (utf8-offset word b) -1))))
                    1))))
     (error () -1)))
 
@@ -167,7 +204,9 @@ library's POSIX regex, as the oracle does.  Read when the dictionary opens.")
 C's reader, as the oracle does.  Read when the dictionary opens.")
 
 ;; one compilation unit: its reader and its error messages call each other
-(with-compilation-unit () (load (merge-pathnames "dict.lisp" *load-truename*)))
+(with-compilation-unit ()
+  (load (merge-pathnames "dictionary-types.lisp" *load-truename*))
+  (load (merge-pathnames "dict.lisp" *load-truename*)))
 
 ;;; A word's disjuncts, built in Lisp (stage L-1.3): src/disjuncts.lisp
 
@@ -186,15 +225,128 @@ selects the original C pipeline. Read when the dictionary opens.")
 (defparameter *lisp-wordgraph* t "Build alternatives in Lisp; NIL selects the C oracle.")
 (defparameter *lisp-flatten* t "Line up graph paths in Lisp; NIL selects C.")
 (defparameter *lisp-lookup* t "Find each token's rules in Lisp; NIL selects C.")
+(defparameter *lisp-sentence-parse* t
+  "L-2.16e: PARSE parses with no C sentence (src/lisp-sentence.lisp): the
+split, the pruning, the count, the linkages, their post-processing and the
+result all in Lisp, with no call into C; C parses a sentence only when
+the Lisp sentence cannot (a dictionary that splits words at random or
+generates, text that is not UTF-8, options that trim the disjuncts at
+random) or fails (*LISP-SENTENCE-ERRORS*).  NIL: C's sentence drives the
+parse, as before.  Read for each sentence.")
+
+(defparameter *lisp-parse-queries* t
+  "L-2.15h: what the parse asks C again and again is answered without a
+call for each question: the count's resource check, the extractor's
+failure, the linkages' places, a linkage's fields, the sentence's and the
+options' fields, what the linkages read of the sentence, the
+post-processing of each linkage (called directly, not through C).  NIL: a
+call each time, as before.  Read for each question.")
+(defparameter *lisp-pattern-chains* t
+  "L-2.15i: the tokenizer walks the chains of patterns (the regex file's,
+the affix classes') in Lisp, with the scanners C had Lisp compile
+(src/tokenize.lisp, \"Patterns\"); NIL: C's match_regex() and
+matchspan_regex(), with a call back to Lisp for each pattern.")
+
+(defparameter *lisp-token-records* t
+  "L-2.15f: make a sentence's words, slots and X nodes as Lisp records in
+the tokenizer, the flattening and the lookup (src/token-records.lisp), C's
+copies made once, when the tokenizer's phases are over; NIL: as C's Gwords,
+which the import reads back (the oracle).  Read for each sentence.")
 (with-compilation-unit ()
+  (load (merge-pathnames "token-records.lisp" *load-truename*))
   (load (merge-pathnames "tokenize.lisp" *load-truename*))
   (load (merge-pathnames "wordgraph.lisp" *load-truename*))
-  (load (merge-pathnames "lookup-exprs.lisp" *load-truename*)))
+  (load (merge-pathnames "lookup-exprs.lisp" *load-truename*))
+  (load (merge-pathnames "token-graph.lisp" *load-truename*)))
+
+(defparameter *lisp-condesc* t
+  "Set the connector descriptors up in Lisp (src/condesc.lisp); NIL: C's
+condesc_setup(), the oracle.  Read when the dictionary opens.")
+(load (merge-pathnames "condesc.lisp" *load-truename*))
 
 (defparameter *lisp-expression-prune* t
   "Initialize connector bounds and prune expressions in Lisp; NIL selects C.
 Read when the dictionary opens.")
 (load (merge-pathnames "exprune.lisp" *load-truename*))
+(defparameter *lisp-power-prune* t "Run power pruning in Lisp; NIL selects the C oracle.")
+(load (merge-pathnames "rule-access.lisp" *load-truename*))
+(load (merge-pathnames "prune-access.lisp" *load-truename*))
+(load (merge-pathnames "power-prune.lisp" *load-truename*))
+(defparameter *lisp-pruning* t "Mandatory-link, PP-rule pruning and coordination in Lisp; NIL selects C.")
+(load (merge-pathnames "pruning.lisp" *load-truename*))
+(defparameter *lisp-storage* t "Use ordinary Lisp objects for migrated parser storage.")
+(load (merge-pathnames "storage.lisp" *load-truename*))
+(defparameter *lisp-word-index* t
+  "Look words up in Lisp's copy of the dictionary's word tree
+(src/word-index.lisp); NIL: in C's tree, the oracle.  Read when the
+dictionary opens.")
+(load (merge-pathnames "dictionary-storage.lisp" *load-truename*))
+(load (merge-pathnames "word-index.lisp" *load-truename*))
+(defparameter *lisp-dictionary-records* t
+  "L-2.17a: make the dictionary's words and expressions as Lisp records
+while its files are read (src/dictionary-records.lisp), C's copies made
+only for a C reader; NIL: C makes them and the import reads them back.
+Read when the dictionary opens.")
+(load (merge-pathnames "dictionary-records.lisp" *load-truename*))
+(defparameter *lisp-sentence-expressions* t
+  "Keep a sentence's expressions as Lisp records from the lookup to the
+disjuncts (src/sentence-expressions.lisp), C's copies made only for a C
+reader; NIL: C's nodes throughout, the oracle.  Read for each sentence.")
+(defparameter *lisp-word-copies* t
+  "L-2.15g: C gets copies of a sentence's words (its Gwords and its slots'
+words) only when a C reader asks for them (lg_nt_word_views()); NIL: at
+once, after the tokenizer, as before.  Read for each sentence.")
+(load (merge-pathnames "token-data.lisp" *load-truename*))
+(defparameter *lisp-word-patterns* t
+  "L-2.17d: read the word patterns (4.0.regex) and the affix file
+(4.0.affix) in Lisp (src/word-patterns.lisp), C's copy made only for a C
+reader; NIL: C reads them.  Read when the dictionary opens.")
+(load (merge-pathnames "sentence-expressions.lisp" *load-truename*))
+(load (merge-pathnames "disjunct-storage.lisp" *load-truename*))
+(load (merge-pathnames "native-prune.lisp" *load-truename*))
+(defparameter *lisp-count* t "Count linkages in Lisp; NIL selects C. Read when the dictionary opens.")
+(defparameter *lisp-native-parse* t
+  "Match, count and build the parse forest on the native records
+(src/native-parse.lisp) when C counts and extracts in Lisp without
+comparing; NIL: on C's copies (src/fast-match.lisp, count.lisp,
+extract-links.lisp).  Read when each matcher is built.")
+(load (merge-pathnames "count.lisp" *load-truename*))
+(defparameter *lisp-fast-match* t "Build and search fast-matcher tables in Lisp; NIL selects C.")
+(load (merge-pathnames "fast-match.lisp" *load-truename*))
+(defparameter *lisp-extraction* t "Build parse forests and extract linkages in Lisp; NIL selects C.")
+(load (merge-pathnames "extract-links.lisp" *load-truename*))
+(load (merge-pathnames "native-parse.lisp" *load-truename*))
+(defparameter *lisp-post-process* t "Post-process and rank linkages in Lisp; NIL selects C.")
+(load (merge-pathnames "pp-lexer.lisp" *load-truename*))
+(load (merge-pathnames "pp-starts.lisp" *load-truename*))
+(load (merge-pathnames "linkage-access.lisp" *load-truename*))
+(load (merge-pathnames "post-process.lisp" *load-truename*))
+(defparameter *lisp-linkage-contents* t
+  "L-2.15e: a linkage made in Lisp keeps its links, words and paths in its
+record; C gets copies of them only when it reads them (lg_lk_views()).
+NIL: C gets them at once, as before.")
+(load (merge-pathnames "linkage-storage.lisp" *load-truename*))
+(defparameter *lisp-native-linkages* t
+  "Make each linkage in Lisp from the native records (src/native-linkage.lisp):
+extraction, link names, the morphology path and empty words; NIL: C does
+them on its copies.  Read for each linkage.")
+(load (merge-pathnames "native-linkage.lisp" *load-truename*))
+(load (merge-pathnames "word-patterns.lisp" *load-truename*))
+(load (merge-pathnames "pp-rules.lisp" *load-truename*))
+
+(defparameter *lisp-constituents* t "Build and print constituent trees in Lisp; NIL selects C.")
+(load (merge-pathnames "constituents.lisp" *load-truename*))
+(defparameter *lisp-parse-loop* t
+  "Run the parse loop (classic_parse()) in Lisp (src/parse-loop.lisp); NIL:
+C's, the oracle.  Read for each sentence.")
+(declaim (ftype (function (sb-sys:system-area-pointer sb-sys:system-area-pointer) (values)) lisp-parse-loop-guarded))
+(load (merge-pathnames "sentence-storage.lisp" *load-truename*))
+;; L-2.14p: disjuncts built and packed in Lisp; L-2.14q: the parser's
+(defparameter *lisp-native-pack* t
+  "Build and pack the disjuncts for pruning in Lisp (src/native-disjuncts.lisp);
+NIL: in C, as the oracle does.  Read when the dictionary opens.")
+(load (merge-pathnames "native-disjuncts.lisp" *load-truename*))
+(load (merge-pathnames "parse-loop.lisp" *load-truename*))
 
 
 ;;; Lisp data
@@ -223,11 +375,9 @@ partial one (:partial t)."
   (tree nil :type t :read-only t)
   (diagnostics nil :type list))
 
-(defvar *dictionary* nil "The open dictionary: a C pointer, or NIL.")
-(defvar *options* nil "The parse options: a C pointer, or NIL.")
 
 (defparameter *linkage-limit* 100
-  "How many of a sentence's linkages C examines (post-processing) when it
+  "How many of a sentence's linkages the parser examines (post-processing) when it
 has more: a random sample of them.  100, Link Grammar's own default, for
 the comparisons with C; build/linkgram-rasp, for Chezweb, uses 10000: a
 long sentence can have two billion linkages, all of the first 100 drawn
@@ -243,9 +393,11 @@ opens.")
   "Open the English dictionary of the folder DATA (data/en inside it) and
 set the options linkgram uses: no word left out (null count 0), no
 islands, quiet."
+  (install-sentence-storage)
   ;; the options first: setting the verbosity also quiets the dictionary's
   ;; messages (Link Grammar keeps it in a global)
   (let ((o (%options-create)))
+    (when (null-sap o) (error "Could not create native parse options"))
     (%set-verbosity o 0)
     (%set-min-null o 0)
     (%set-max-null o 0)
@@ -257,11 +409,30 @@ islands, quiet."
   (if *lisp-dictionary* (install-lisp-dictionary) (uninstall-lisp-dictionary))
   (if *lisp-disjuncts* (install-lisp-disjuncts) (uninstall-lisp-disjuncts))
   (if *lisp-tokenizer* (install-lisp-tokenizer) (uninstall-lisp-tokenizer))
+  (install-dictionary-storage)
+  (install-condesc)
+  (install-token-data)
+  (install-word-patterns)
+  (install-sentence-expressions)
+  (install-disjunct-storage)
+  (install-linkage-storage)
+  (install-native-linkages)
   (install-expression-prune)
+  (install-power-prune)
+  (install-pruning)
+  (install-count)
+  (install-fast-match)
+  (install-extraction)
+  (install-post-process)
+  (install-constituents)
+  (install-native-pack)
   (%set-data-dir (namestring (truename data)))
   (let ((d (%dictionary-create "en")))
     (when (zerop (sb-sys:sap-int d)) (error "linkgram: no English dictionary in ~A" data))
     (setf *dictionary* d))
+  ;; L-2.16e: what the sentences with no C sentence read of the dictionary
+  ;; and the options, read now, with the dictionary
+  (when *lisp-sentence-parse* (setf *sentence-facts* nil) (ls-prepare))
   t)
 
 (declaim (ftype (function (string) t) read-tree))
@@ -291,11 +462,82 @@ strings: words keep their case and punctuation."
       (node))))
 
 (declaim (ftype (function (sb-sys:system-area-pointer simple-string fixnum fixnum boolean) result) linkage-result))
+(defparameter *lisp-result* t
+  "Read the best linkage's words, spans, links and constituent tree from its
+Lisp record (NATIVE-LINKAGE-RESULT); NIL: through C's linkage API, the
+oracle.  Read for each sentence.")
+
+(declaim (ftype (function (sb-sys:system-area-pointer sb-sys:system-area-pointer) (or null simple-string))
+                native-tree-text))
+(defun native-tree-text (s l)
+  "linkage_print_constituent_tree(l, 1) made in Lisp, as the text C would
+give: NIL when post-processing failed (C gives NULL)."
+  (when (plusp (%pd-failed s)) (return-from native-tree-text nil))
+  (handler-case
+      (multiple-value-bind (flat expected-spans) (constituent-flat l)
+        (let ((root (ct-parse-flat flat)))
+          (ct-assign-spans root 0)
+          (when (and expected-spans (not (string= expected-spans (ct-span-string root))))
+            (error "Constituent node spans differ from C"))
+          ;; C gets these characters as bytes and gives them back as UTF-8
+          (let ((text (ct-print-tree root t)))
+            (sb-ext:octets-to-string (map '(vector (unsigned-byte 8)) #'char-code text) :external-format :utf-8))))
+    (error (e) (push (princ-to-string e) *constituent-errors*)
+      (%dict-message (format nil "linkgram constituents: ~A~%" e)) (%pd-fail l) nil)))
+
+(declaim (ftype (function (sb-sys:system-area-pointer) (function (fixnum) fixnum)) byte-to-char-counter))
+(defun byte-to-char-counter (s)
+  "A function giving, for a byte offset into the sentence S's text, the
+number of characters before it (linkage_get_word_char_start()), -1 when
+those bytes are not UTF-8."
+  (let* ((p (%tok-orig s))
+         (n (loop for i of-type fixnum from 0 until (zerop (sb-sys:sap-ref-8 p i)) finally (return i)))
+         (bytes (make-array n :element-type '(unsigned-byte 8))))
+    (dotimes (i n) (setf (aref bytes i) (sb-sys:sap-ref-8 p i)))
+    (lambda (pos)
+      (declare (fixnum pos))
+      (if (<= 0 pos n)
+          (handler-case (length (sb-ext:octets-to-string bytes :end pos :external-format :utf-8))
+            (error () -1))
+          -1))))
+
+(declaim (ftype (function (sb-sys:system-area-pointer sb-sys:system-area-pointer simple-string fixnum fixnum boolean)
+                          (or null result))
+                native-linkage-result))
+(defun native-linkage-result (s l text linkages null-count timed-out)
+  "The best linkage L of sentence S as a RESULT, read from its Lisp record
+(the words and display path made in Lisp, src/native-linkage.lisp); NIL
+when it has none, and C's linkage API is read instead."
+  (let ((r (and *lisp-result* (lk-for l))))
+    (when (and r (lk-record-words r) *lisp-constituents* (zerop (%ct-verifying)))
+      (let* ((fields (lk-record-fields r)) (n (aref fields 0)) (count (aref fields 1))
+             (words (map 'simple-vector (lambda (w) (coerce w 'simple-string)) (lk-record-words r)))
+             (display (svref (lk-record-paths r) 1))
+             (chars (byte-to-char-counter s))
+             (spans (coerce (loop for i below n
+                                  collect (let* ((g (svref display i))
+                                                 (start (if (typep g 'sb-sys:system-area-pointer) (%wg-int s g 7)
+                                                            (aref (td-word-fields g) 7)))
+                                                 (end (if (typep g 'sb-sys:system-area-pointer) (%wg-int s g 8)
+                                                          (aref (td-word-fields g) 8)))
+                                                 (a (funcall chars start)) (b (funcall chars end)))
+                                            (and (<= 0 a b (length text)) (< a b) (cons a b))))
+                            'simple-vector))
+             (links (loop for i below count
+                          collect (let ((link (svref (lk-record-links r) i)))
+                                    (make-link (coerce (lk-link-name link) 'simple-string)
+                                               (lk-link-left link) (lk-link-right link)))))
+             (tree-text (native-tree-text s l)))
+        (unless (= n (length words)) (error "The linkage record has ~D words for ~D" (length words) n))
+        (unless tree-text (error "Post-processing failed while building the constituent tree"))
+        (make-result text linkages timed-out words spans null-count links (read-tree tree-text))))))
+
 (defun linkage-result (s text linkages null-count timed-out)
   "The best linkage of sentence S as a RESULT."
   (let ((l (%linkage-create 0 s *options*)))
     (when (zerop (sb-sys:sap-int l)) (error "linkgram: linkage_create failed on ~S" text))
     (unwind-protect
+         (or (native-linkage-result s l text linkages null-count timed-out)
          (let* ((n (%num-words l))
                 (words (coerce (loop for i below n collect (coerce (%word l i) 'simple-string)) 'simple-vector))
                 (spans (coerce (loop for i below n
@@ -307,20 +549,29 @@ strings: words keep their case and punctuation."
                                                 (%link-lword l i) (%link-rword l i))))
                 (tree-sap (%tree l 1))
                 (tree (unwind-protect
-                           (read-tree (sb-alien::c-string-to-string tree-sap :utf-8 'character))
+                           (progn (when (null-sap tree-sap) (error "Post-processing failed while building the constituent tree"))
+                             (read-tree (sb-alien::c-string-to-string tree-sap :utf-8 'character)))
                         (%free-tree tree-sap))))
-           (make-result text linkages timed-out words spans null-count links tree))
+           (make-result text linkages timed-out words spans null-count links tree)))
       (%linkage-delete l))))
 
 (defun sentence-diagnostics (s r code)
   "Dictionary fallback candidates and omitted words are clues, not errors."
   (let ((unknown nil) (guessed nil) (omitted nil))
-    (dotimes (i (%wg-length s))
-      (loop for j from 0 for w = (%lx-gword s i j) until (null-sap w) do
-        (let ((status (%tok-status w)) (word (%tok-subword w)))
-          (cond ((logtest status 1) (pushnew word unknown :test #'string=))
-                ((and (logtest status +ws-regex+) (not (logtest status +ws-indict+)))
-                 (pushnew word guessed :test #'string=))))))
+    (flet ((note (status word)
+             (cond ((logtest status 1) (pushnew word unknown :test #'string=))
+                   ((and (logtest status +ws-regex+) (not (logtest status +ws-indict+)))
+                    (pushnew word guessed :test #'string=)))))
+      ;; L-2.15g: the slots' words from the sentence's records, when it has them
+      (let ((state (gethash (td-id s) *token-sentences*)))
+        (if state
+            (loop for slot across (td-sentence-slots state) do
+              (loop for w across (or (td-slot-words slot) #()) do
+                (note (svref (td-word-fields w) 0) (td-word-text w))))
+            ;; L-2.16e: a sentence with no C sentence and no records has no words
+            (dotimes (i (if *ls* 0 (%wg-length s)))
+              (loop for j from 0 for w = (%lx-gword s i j) until (null-sap w) do
+                (note (%tok-status w) (%tok-subword w)))))))
     (loop for word across (result-words r) for span across (result-spans r)
           when (and span (plusp (result-null-count r)) (> (length word) 2)
                     (char= (char word 0) #\[)
@@ -335,13 +586,17 @@ strings: words keep their case and punctuation."
           (cons "guessed" (nreverse guessed))
           (cons "omitted" (nreverse omitted)))))
 
-(declaim (ftype (function (string &key (:partial boolean) (:diagnostics boolean)) result) parse))
+(declaim (ftype (function (string &key (:partial boolean) (:diagnostics boolean)) result) parse)
+         (ftype (function (string boolean boolean) (or null result)) ls-parse))
+
 (defun parse (text &key partial diagnostics)
   "Parse TEXT, one sentence.  With PARTIAL, a sentence with no complete
 linkage is parsed again letting words out, and its best partial linkage is
 returned (RESULT-LINKAGES stays 0, RESULT-NULL-COUNT says how many words
 were left out): what a grammar checker shows for a rejected sentence."
   (unless *dictionary* (open-dictionary))
+  (let ((r (and *lisp-sentence-parse* (ls-parse text partial diagnostics))))
+    (when r (return-from parse r)))
   (let* ((text (coerce text 'simple-string))
          (s (%sentence-create text *dictionary*)))
     (when (zerop (sb-sys:sap-int s)) (error "linkgram: sentence_create failed on ~S" text))
@@ -398,3 +653,7 @@ Lisp builds with C's."
   (when (zerop (%dict-dump-disjuncts *dictionary* (namestring path) max-cost max-written max-clauses))
     (error "linkgram: cannot write ~A" path))
   t)
+
+;; L-2.16a: a sentence with no C sentence (L-2.16e: loaded last, as it
+;; makes the RESULT that PARSE gives)
+(load (merge-pathnames "lisp-sentence.lisp" *load-truename*))

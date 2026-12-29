@@ -6,3 +6,6 @@ git/next-commit.txt
 # backups of edited files
 bkp/
 .DS_Store
+
+# Personal rules written by Chezweb C-x a
+/added-rules.lisp

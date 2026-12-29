@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "api-structures.h"
+#include "native-token-data.h"
 #include "dict-common/dict-structures.h"
 #include "print/print-util.h"
 #include "tokenize/tok-structures.h"
@@ -62,6 +63,7 @@ static void put_list(dyn_str *s, const char *what, Gword **list)
 link_public_api(char *) lg_tok_dump(Sentence sent);
 char *lg_tok_dump(Sentence sent)
 {
+	lg_nt_word_views(sent); /* L-2.15g */
 	dyn_str *s = dyn_str_new();
 	const char *orig = sent->orig_sentence;
 
@@ -85,6 +87,7 @@ char *lg_tok_dump(Sentence sent)
 		dyn_strcat(s, "\n");
 	}
 
+	lg_nt_x_views(sent); /* L-2.15d */
 	for (size_t i = 0; i < sent->length; i++)
 	{
 		const Word *wd = &sent->word[i];

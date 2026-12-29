@@ -16,6 +16,8 @@
 #include "dict-affix.h"
 #include "dict-api.h"
 #include "dict-common.h"
+#include "native-dictionary.h"
+#include "native-token-data.h"
 #include "dict-defines.h"
 #include "disjunct-utils.h"
 #include "file-utils.h"                // free_categories_from_disjunct_array
@@ -186,7 +188,7 @@ bool dictionary_word_is_known(const Dictionary dict, const char * word)
 	const char * regex_name;
 	if (dict_has_word(dict, word)) return true;
 
-	regex_name = match_regex(dict->regex_root, word);
+	regex_name = match_regex(lg_ap_views(dict)->regex_root, word);
 	if (NULL == regex_name) return false;
 
 	return dict_has_word(dict, regex_name);
@@ -322,6 +324,8 @@ static void affix_list_delete(Dictionary dict)
 void dictionary_delete(Dictionary dict)
 {
 	if (!dict) return;
+	lg_md_release(dict);
+	lg_nd_release(dict);
 
 	if (verbosity >= D_USER_INFO) {
 		prt_error("Info: Freeing dictionary %s\n", dict->name);
@@ -395,3 +399,6 @@ bool dictionary_generation_request(const Dictionary dict)
 
 	return false;
 }
+
+/* Internal view cleanup, shared with native metadata import. */
+void lg_md_free_affix_classes(Dictionary d) { affix_list_delete(d); }

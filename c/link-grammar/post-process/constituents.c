@@ -15,11 +15,13 @@
 #include <string.h>
 
 #include "api-structures.h"
+#include "native-disjunct-data.h"
 #include "dict-common/dict-common.h"    // Dictionary_s
 #include "dict-common/dict-defines.h"   // RIGHT_WALL_WORD
 #include "error.h"
 #include "linkage/linkage.h"
 #include "post-process/post-process.h"
+#include "post-process/pp_knowledge.h"
 #include "post-process/pp-structures.h"
 #include "string-set.h"
 #include "utilities.h"
@@ -960,6 +962,7 @@ static char *
 exprint_constituent_structure(con_context_t *ctxt,
                               Linkage linkage, int numcon_total)
 {
+	lg_lk_reader(linkage); /* L-2.15a, L-2.15e: reads the chosen disjuncts */
 	size_t w;
 	int c;
 	bool *leftdone = alloca(numcon_total * sizeof(bool));
@@ -1084,11 +1087,13 @@ static char * do_print_flat_constituents(con_context_t *ctxt, Linkage linkage)
 		sent->constituent_pp = post_process_new(sent->dict->hpsg_knowledge);
 
 	do_post_process(sent->constituent_pp, linkage, linkage->is_sent_long);
+	if(sent->lisp_post_process_error) {string_set_delete(ctxt->phrase_ss);ctxt->phrase_ss=NULL;return NULL;}
 
 	/** No-op. If we wanted to debug domain names, we could do this...
 	 * linkage_free_pp_info(linkage);
 	 * linkage_set_domain_names(sent->constituent_pp, linkage);
 	 */
+	if(!post_process_materialize(sent->constituent_pp,linkage)){string_set_delete(ctxt->phrase_ss);ctxt->phrase_ss=NULL;return NULL;}
 	numcon_subl = read_constituents_from_domains(ctxt, linkage, numcon_total);
 	numcon_total += numcon_subl;
 	assert (numcon_total < ctxt->conlen, "Too many constituents (c)");
@@ -1102,7 +1107,7 @@ static char * do_print_flat_constituents(con_context_t *ctxt, Linkage linkage)
 	string_set_delete(ctxt->phrase_ss);
 	ctxt->phrase_ss = NULL;
 
-	post_process_free_data(&sent->constituent_pp->pp_data);
+	post_process_clear(sent->constituent_pp);
 
 	return q;
 }
@@ -1272,6 +1277,7 @@ static CNode * linkage_constituent_tree(Linkage linkage)
 	CNode * root;
 
 	p = print_flat_constituents(linkage);
+	if(!p)return NULL;
 
 	q = strtok_r(p, " ", &saveptr);
 	assert(token_type(q) == OPEN_TOK, "Illegal beginning of string");
@@ -1305,7 +1311,7 @@ static void linkage_free_constituent_tree(CNode * n)
  * mode 2: flat, bracketed tree [A like [B this B] A]
  * mode 3: flat, treebank-style tree (A like (B this))
  */
-char * linkage_print_constituent_tree(Linkage linkage, ConstituentDisplayStyle mode)
+static char * linkage_print_constituent_tree_c(Linkage linkage, ConstituentDisplayStyle mode)
 {
 	CNode * root;
 
@@ -1320,6 +1326,7 @@ char * linkage_print_constituent_tree(Linkage linkage, ConstituentDisplayStyle m
 		dyn_str * cs;
 		cs = dyn_str_new();
 		root = linkage_constituent_tree(linkage);
+		if(!root) {dyn_str_delete(cs);return NULL;}
 		print_tree(cs, (mode==1), root, 0, 0);
 		linkage_free_constituent_tree(root);
 		dyn_strcat(cs, "\n");
@@ -1337,4 +1344,126 @@ char * linkage_print_constituent_tree(Linkage linkage, ConstituentDisplayStyle m
 void linkage_free_constituent_tree_str(char * s)
 {
 	dyn_str_release(s);
+}
+
+/* L-2.13: C owns the public result string; all phrase/tree decisions and
+ * printing are Lisp's. The original implementation remains the oracle. */
+typedef int (*lg_ct_fn)(Linkage,int,char **);
+static lg_ct_fn lisp_constituents;
+static TLS bool ct_verify;
+static TLS uint64_t ct_stats[12];
+link_public_api(void) lg_set_constituents(lg_ct_fn fn);
+void lg_set_constituents(lg_ct_fn fn) {lisp_constituents=fn;}
+link_public_api(void) lg_ct_verify(int on);
+void lg_ct_verify(int on) {ct_verify=!!on;}
+link_public_api(void) lg_ct_reset_stats(void);
+void lg_ct_reset_stats(void) {memset(ct_stats,0,sizeof(ct_stats));}
+link_public_api(uint64_t) lg_ct_stat(int i);
+uint64_t lg_ct_stat(int i) {return ct_stats[i];}
+/* Calling the oracle on a separate context preserves the live domains.
+ * Its rule-use counters are restored: verification must not count twice. */
+static char *ct_oracle(Linkage l,int mode) {
+ struct Sentence_s sent=*l->sent;struct Linkage_s copy=*l;copy.sent=&sent;
+ sent.constituent_pp=NULL;sent.lisp_post_process_error=false;
+ pp_knowledge *k=sent.dict->hpsg_knowledge;
+ size_t counts[]={k->n_contains_one_rules,k->n_contains_none_rules,k->n_form_a_cycle_rules,k->n_bounded_rules};
+ size_t total=counts[0]+counts[1]+counts[2]+counts[3],at=0;int *uses=malloc((total?total:1)*sizeof(int));
+ for(int g=0;g<4;g++)for(size_t i=0;i<counts[g];i++){uses[at]=pp_rule_use_get(k,g,i);if(uses[at++]<0){l->sent->lisp_post_process_error=true;free(uses);return NULL;}}
+ char *r=linkage_print_constituent_tree_c(&copy,mode);
+ post_process_free(sent.constituent_pp);at=0;
+ for(int g=0;g<4;g++)for(size_t i=0;i<counts[g];i++)if(!pp_rule_use_set(k,g,i,uses[at++]))l->sent->lisp_post_process_error=true;
+ free(uses);return r;
+}
+char *linkage_print_constituent_tree(Linkage l,ConstituentDisplayStyle mode) {
+ if(!l || !l->sent->dict->hpsg_knowledge || mode==NO_DISPLAY)return NULL;
+ /* L-2.15a: C's builder (and its copy of the sentence, for the oracle)
+  * reads the chosen disjuncts */
+ if((!lisp_constituents || ct_verify || (mode!=MULTILINE && mode!=SINGLE_LINE && mode!=BRACKET_TREE))
+    && !lg_lk_reader(l))return NULL; /* L-2.15e */
+ if(mode!=MULTILINE && mode!=SINGLE_LINE && mode!=BRACKET_TREE)
+  return linkage_print_constituent_tree_c(l,mode);
+ if(!lisp_constituents){ct_stats[0]++;return linkage_print_constituent_tree_c(l,mode);}
+ if(l->sent->lisp_post_process_error)return NULL;
+ char *expected=ct_verify?ct_oracle(l,mode):NULL,*out=NULL;
+ ct_stats[1]++;int ok=lisp_constituents(l,mode,&out);
+ if(ok<0 || !out){ct_stats[4]++;l->sent->lisp_post_process_error=true;}
+ if(ct_verify && !l->sent->lisp_post_process_error) {
+  if(!expected || strcmp(expected,out)) {
+   ct_stats[3]++;l->sent->lisp_post_process_error=true;
+   prt_error("Lisp constituent output differs from C (mode %d)\n",mode);
+  } else {ct_stats[2]++;ct_stats[5+mode-1]++;}
+ }
+ free(expected);
+ if(l->sent->lisp_post_process_error){if(out)ct_stats[9]++;free(out);return NULL;}
+ return out;
+}
+link_public_api(Postprocessor *) lg_ct_prepare(Linkage l);
+/* L-2.16e: the dictionary's constituent knowledge (4.0.constituent-knowledge). */
+link_public_api(pp_knowledge *) lg_ct_knowledge(Sentence s);
+pp_knowledge *lg_ct_knowledge(Sentence s) {return s->dict->hpsg_knowledge;}
+Postprocessor *lg_ct_prepare(Linkage l) {
+ Sentence s=l->sent;
+ if(!s->constituent_pp)s->constituent_pp=post_process_new(s->dict->hpsg_knowledge);
+ do_post_process(s->constituent_pp,l,l->is_sent_long);
+ return s->lisp_post_process_error?NULL:s->constituent_pp;
+}
+link_public_api(void) lg_ct_clear(Linkage l);
+void lg_ct_clear(Linkage l) {if(l->sent->constituent_pp)post_process_clear(l->sent->constituent_pp);}
+link_public_api(const char *) lg_ct_word(Linkage l,int i);
+const char *lg_ct_word(Linkage l,int i) {lg_lk_views(l);return l->word[i];}
+link_public_api(int) lg_ct_domain_start(Postprocessor *p,int i);
+int lg_ct_domain_start(Postprocessor *p,int i) {return p->pp_data.domain_array[i].start_link;}
+link_public_api(char *) lg_ct_output_new(char **out,int n);
+char *lg_ct_output_new(char **out,int n) {*out=calloc((size_t)n+1,1);if(*out)ct_stats[8]++;return *out;}
+
+/* Test-only checkpoints of C's ordered intermediate phrase arrays. */
+typedef struct {con_context_t context;int count;} CT_reference;
+link_public_api(int) lg_ct_verifying(void);
+int lg_ct_verifying(void) {return ct_verify;}
+link_public_api(CT_reference *) lg_ct_reference_new(Linkage l);
+CT_reference *lg_ct_reference_new(Linkage l) {
+ lg_lk_reader(l); /* L-2.15a, L-2.15e */
+ ct_stats[10]++;CT_reference *r=calloc(1,sizeof(*r));con_context_t *c=&r->context;
+ c->conlen=l->num_links+l->num_words;c->phrase_ss=string_set_create();
+ c->wordtype=calloc(l->num_words,sizeof(WType));c->constituent=calloc(c->conlen,sizeof(constituent_t));return r;
+}
+link_public_api(void) lg_ct_reference_step(CT_reference *r,Linkage l,int stage);
+void lg_ct_reference_step(CT_reference *r,Linkage l,int stage) {
+ switch(stage){case 0:generate_misc_word_info(&r->context,l);break;
+ case 1:if(!post_process_materialize(l->sent->constituent_pp,l))return;r->count=read_constituents_from_domains(&r->context,l,0);break;
+ case 2:r->count=merge_constituents(&r->context,l,r->count);break;
+ case 3:r->count=last_minute_fixes(&r->context,l,r->count);break;default:abort();}
+}
+link_public_api(int) lg_ct_reference_count(CT_reference *r);
+int lg_ct_reference_count(CT_reference *r) {return r->count;}
+link_public_api(int) lg_ct_reference_word(CT_reference *r,int i);
+int lg_ct_reference_word(CT_reference *r,int i) {return r->context.wordtype[i];}
+link_public_api(int64_t) lg_ct_reference_field(CT_reference *r,int i,int field);
+int64_t lg_ct_reference_field(CT_reference *r,int i,int field) {
+ constituent_t *p=&r->context.constituent[i];switch(field){case 0:return p->left;case 1:return p->right;
+ case 2:return p->canon;case 3:return p->valid;case 4:return (unsigned char)p->domain_type;default:abort();}
+}
+link_public_api(const char *) lg_ct_reference_string(CT_reference *r,int i,int field);
+const char *lg_ct_reference_string(CT_reference *r,int i,int field) {
+ constituent_t *p=&r->context.constituent[i];return field?p->start_link:p->type;
+}
+link_public_api(void) lg_ct_reference_free(CT_reference *r);
+void lg_ct_reference_free(CT_reference *r) {ct_stats[11]++;string_set_delete(r->context.phrase_ss);free(r->context.wordtype);free(r->context.constituent);free(r);}
+/* Node spans are independently checked using the retained C tree reader. */
+static void ct_span_string(dyn_str *out,CNode *n) {
+ int count=0;for(CNode *c=n->child;c;c=c->next)count++;
+ char b[96];snprintf(b,sizeof(b),"%d,%d,%d;",n->start,n->end,count);dyn_strcat(out,b);
+ for(CNode *c=n->child;c;c=c->next)ct_span_string(out,c);
+}
+link_public_api(char *) lg_ct_test_spans(const char *flat);
+char *lg_ct_test_spans(const char *flat) {
+ char *copy=strdup(flat),*saveptr,*q=strtok_r(copy," ",&saveptr);
+ assert(token_type(q)==OPEN_TOK,"Illegal beginning of constituent string");
+ CNode *root=make_CNode(q+1);root=parse_string(root,&saveptr);assign_spans(root,0);
+ dyn_str *out=dyn_str_new();ct_span_string(out,root);linkage_free_constituent_tree(root);free(copy);return dyn_str_take(out);
+}
+link_public_api(char *) lg_ct_reference_spans(CT_reference *r,Linkage l);
+char *lg_ct_reference_spans(CT_reference *r,Linkage l) {
+ char *flat=exprint_constituent_structure(&r->context,l,r->count);
+ char *out=lg_ct_test_spans(flat);free(flat);return out;
 }

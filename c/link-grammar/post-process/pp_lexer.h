@@ -23,6 +23,8 @@ typedef struct pp_label_node_s
 #define PP_LEXER_MAX_LABELS 512
 struct PPLexTable_s
 {
+	bool native, failed;
+	const char *bridge_token;
 	void *scanner;  /* Reentrant lexer structure */
 	String_set *string_set;
 	const char *labels[PP_LEXER_MAX_LABELS];             /* array of labels  */
@@ -41,3 +43,5 @@ int   pp_lexer_count_tokens_of_label  (PPLexTable *lt);
 const char *pp_lexer_get_next_token_of_label(PPLexTable *lt);
 int   pp_lexer_count_commas_of_label  (PPLexTable *lt);
 const char **pp_lexer_get_next_group_of_tokens_of_label(PPLexTable *lt, size_t *n_toks);
+
+bool pp_lexer_failed(PPLexTable *);

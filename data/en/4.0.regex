@@ -18,6 +18,22 @@
 % stop further match tries until a different regex name is encountered.
 % Thus, they can serve as a kind of a negative look-ahead.
 
+% linkgram (28 December 2026): LaTeX's citation commands (4.0.dict),
+% without the last }, which the tokenizer cuts off: \cite{key},
+% \citep[p.~3]{key1,key2}, \autocite*{key} ...; and the two words that a
+% space in the [...] makes of one: \cite[Book~VII, and 527b]{key}.
+% First, so that no other pattern takes the word.
+<LATEX-CITATION>: /^\\[a-zA-Z]*cite[a-zA-Z]*\*?(\[[^][]*\])*\{[^{}]+$/
+<LATEX-CITATION>: /^\\[a-zA-Z]*cite[a-zA-Z]*\*?(\[[^][]*\])*\[[^][{}]+$/
+<LATEX-CITATION-KEY>: /^[^][{}\\]+\](\[[^][]*\])*\{[^{}]+$/
+
+% linkgram (28 December 2026): the order of an algorithm (4.0.dict), without
+% the last ), which the tokenizer cuts off: O(n), O(n^2), O((n+m)k), and
+% without the last two: O(log(n)); and a formula between dollars.
+<ALGORITHM-ORDER>: /^[OoΘΩω]\(([^()]|\([^()]*\))+$/
+<ALGORITHM-ORDER-NESTED>: /^[OoΘΩω]\(([^()]|\([^()]*\))*\([^()]+$/
+<LATEX-MATH>: /^\$[^$]+\$$/
+
 % Numbers.
 % XXX, we need to add utf8 U+00A0 "no-break space"
 % 
@@ -50,6 +66,9 @@
 <FRACTION>: /^[0-9]+\/[0-9]+$/
 % "10(3)" exponent (used in PubMed)
 <NUMBERS>: /^[0-9.,-]*[0-9][0-9.,-]*\([0-9:.,-]*[0-9][0-9.,-]*\)$/
+
+% linkgram (28 December 2026): "10+ million"
+<NUMBERS-PLUS>: /^[0-9][0-9.,]*\+$/
 
 % Roman numerals
 % The first expr has the problem that it matches an empty string.  The
@@ -250,6 +269,9 @@
 <HYPHENATED-WORDS>: !/[[:punct:]]$/
 <HYPHENATED-WORDS>:
   /^([[:alnum:]]|5'|3'|2'|N')([[:alnum:],:.()[-]|\]|5'|3'|2'|N')*-([[:alnum:],:.()[-]|\])*[[:alnum:]]*$/
+
+% linkgram (28 December 2026): words joined by an en dash: tumor–immune.
+<EN-DASH-WORDS>: /^[[:alpha:]][[:alnum:]-]*(–[[:alnum:]][[:alnum:]-]*)+$/
 
 % Emoticon checks must come *after* the above, so that the above take precedence.
 % See Wikipedia List_of_emoticons (also the References section).

@@ -60,6 +60,7 @@ struct PP_data_s
  */
 struct Postprocessor_s
 {
+	bool native_context; /* Lisp owns sentence sets and relevant-rule lists. */
 	pp_knowledge  * knowledge;           /* Internal rep'n of the actual rules */
 	int n_global_rules_firing;           /* this & the next are diagnostic     */
 	int n_local_rules_firing;
@@ -131,6 +132,11 @@ typedef struct pp_rule_s
 typedef struct PPLexTable_s PPLexTable;
 struct pp_knowledge_s
 {
+	bool rules_view_ready;
+	bool native_rules; /* Dictionary rule families and link sets belong to Lisp. */
+	bool native_starts;
+	const char *start_name_view;
+	bool native_rule_uses; /* Counters belong to the Lisp knowledge owner. */
 	PPLexTable *lt; /* Internal rep'n of sets of strings from knowledge file */
 	const char *path; /* Name of file we loaded from */
 

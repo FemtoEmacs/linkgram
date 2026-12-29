@@ -31,3 +31,33 @@ working on macOS and Linux, and never discard the human's work (no
   difference is either fixed or explained in the README.
 - Backups of edited files go in a `bkp/` folder beside the file.
 - `make check` must pass before every commit.
+
+## Data representation (speed)
+
+A Lisp program much slower than its C original usually keeps lists where C
+has arrays, boxed general objects where C reads a value directly, and
+interprets at run time what could be compiled. In linkgram:
+
+- Records live in structures whose slots have declared types (`fixnum`,
+  `(unsigned-byte 8)`, `single-float`, `simple-string`, another
+  structure), and in arrays with an `:element-type` (`fixnum`,
+  `(signed-byte 32)`, `(unsigned-byte 8)`, `single-float`) or simple
+  vectors of structures. A slot holds one kind of thing: not NIL, a C
+  pointer or a Lisp record in turn.
+- Lisp records refer to each other directly, or by index into an array;
+  never by looking up a C address in a hash table.
+- No list or vector is rebuilt inside a loop (no `mapcar` or
+  `(coerce (loop ... collect ...) 'vector)` per query); data that does not
+  change while the dictionary is open is read from C once.
+- C pointers are not kept in Lisp objects: each kept SAP is a boxed heap
+  object (about 130 ns and 32 bytes, against 5 ns for one used at once).
+- Every function has a `declaim ftype`; hot code declares its local
+  variables' types. No alien access whose type SBCL cannot resolve at
+  compile time (it falls back to the interpreter).
+- Data used again and again (post-processing patterns, a word's
+  disjuncts) may be compiled at run time into closures, as CL-PPCRE
+  compiles regexes.
+
+Measure before and after (`tests/oracle-test.lisp` gives C's and Lisp's
+times) and keep C as the oracle: a faster representation must give the
+same results.

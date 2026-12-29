@@ -14,6 +14,8 @@
 #include <string.h>
 
 #include "api-structures.h"
+#include "native-sentence-data.h"
+#include "native-token-data.h"
 #include "connectors.h"
 #include "dict-common/dict-common.h"
 #include "parse/parse.h"
@@ -42,7 +44,7 @@ Parse_Options parse_options_create(void)
 	Parse_Options po;
 
 	init_memusage();
-	po = (Parse_Options) malloc(sizeof(struct Parse_Options_s));
+	po = (Parse_Options) calloc(1,sizeof(struct Parse_Options_s));
 
 	/* Here's where the values are initialized */
 
@@ -83,13 +85,16 @@ Parse_Options parse_options_create(void)
 	po->display_morphology = true;
 	po->dialect = (dialect_info){ .conf = strdup("") };
 
+	if(!lg_so_option_new(po)){parse_options_delete(po);return NULL;}
 	return po;
 }
 
 static void free_dialect_info(dialect_info *);
 int parse_options_delete(Parse_Options opts)
 {
+	lg_so_option_release(opts);
 	resources_delete(opts->resources);
+	lg_md_cost_release(opts);
 	free_dialect_info(&opts->dialect);
 	free(opts);
 	return 0;
@@ -105,19 +110,27 @@ void parse_options_set_cost_model_type(Parse_Options opts, Cost_Model_type cm)
 	default:
 		prt_error("Error: Illegal cost model: %d\n", (int)cm);
 	}
+
+	lg_so_option_changed(opts,13);
 }
 
 Cost_Model_type parse_options_get_cost_model_type(Parse_Options opts)
 {
+	if(opts->native_options)return lg_so_option_get(opts,13);
+
 	return opts->cost_model.type;
 }
 
 void parse_options_set_perform_pp_prune(Parse_Options opts, bool dummy)
 {
 	opts->perform_pp_prune = dummy;
+
+	lg_so_option_changed(opts,8);
 }
 
 bool parse_options_get_perform_pp_prune(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,8);
+
 	return opts->perform_pp_prune;
 }
 
@@ -126,14 +139,20 @@ void parse_options_set_verbosity(Parse_Options opts, int dummy)
 	opts->verbosity = dummy;
 	verbosity = opts->verbosity;
 	/* this is one of the only global variables. */
+
+	lg_so_option_changed(opts,0);
 }
 
 int parse_options_get_verbosity(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,0);
+
 	return opts->verbosity;
 }
 
 void parse_options_set_debug(Parse_Options opts, const char * dummy)
 {
+	if(lg_so_option_text(opts,19,dummy))return;
+
 	/* The comma-separated list of functions is limited to this size.
 	 * Can be easily dynamically allocated. In any case it is not reentrant
 	 * because the "debug" variable is static. */
@@ -166,6 +185,8 @@ void parse_options_set_debug(Parse_Options opts, const char * dummy)
 }
 
 char * parse_options_get_debug(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_text_get(opts,19);
+
 	static char buff[256]; /* see parse_options_set_debug() */
 	char *buffp = buff;
 
@@ -181,6 +202,8 @@ char * parse_options_get_debug(Parse_Options opts) {
 
 void parse_options_set_test(Parse_Options opts, const char * dummy)
 {
+	if(lg_so_option_text(opts,20,dummy))return;
+
 	/* The comma-separated test features is limited to this size.
 	 * Can be easily dynamically allocated. In any case it is not reentrant
 	 * because the "test" variable is static. */
@@ -213,6 +236,8 @@ void parse_options_set_test(Parse_Options opts, const char * dummy)
 }
 
 char * parse_options_get_test(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_text_get(opts,20);
+
 	static char buff[256]; /* see parse_options_set_test() */
 	char *buffp = buff;
 
@@ -249,40 +274,60 @@ bool parse_options_get_use_sat_parser(Parse_Options opts) {
 void parse_options_set_linkage_limit(Parse_Options opts, int dummy)
 {
 	opts->linkage_limit = dummy;
+
+	lg_so_option_changed(opts,10);
 }
 int parse_options_get_linkage_limit(Parse_Options opts)
 {
+	if(opts->native_options)return lg_so_option_get(opts,10);
+
 	return opts->linkage_limit;
 }
 
 void parse_options_set_disjunct_cost(Parse_Options opts, float dummy)
 {
 	opts->disjunct_cost = dummy;
+
+	lg_so_option_changed(opts,16);
 }
 float parse_options_get_disjunct_cost(Parse_Options opts)
 {
+	if(opts->native_options)return lg_so_option_cost(opts);
+
 	return opts->disjunct_cost;
 }
 
 void parse_options_set_min_null_count(Parse_Options opts, int val) {
 	opts->min_null_count = val;
+
+	lg_so_option_changed(opts,2);
 }
 int parse_options_get_min_null_count(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,2);
+
 	return opts->min_null_count;
 }
 
 void parse_options_set_max_null_count(Parse_Options opts, int val) {
 	opts->max_null_count = val;
+
+	lg_so_option_changed(opts,3);
 }
 int parse_options_get_max_null_count(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,3);
+
 	return opts->max_null_count;
 }
 
 void parse_options_set_islands_ok(Parse_Options opts, bool dummy) {
 	opts->islands_ok = dummy;
+
+	lg_so_option_changed(opts,4);
 }
 
 bool parse_options_get_islands_ok(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,4);
+
 	return opts->islands_ok;
 }
 
@@ -297,25 +342,37 @@ void parse_options_set_spell_guess(Parse_Options opts, int dummy) {
 	}
 
 #endif /* defined HAVE_HUNSPELL || defined HAVE_ASPELL */
+
+	lg_so_option_changed(opts,12);
 }
 
 int parse_options_get_spell_guess(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,12);
+
 	return opts->use_spell_guess;
 }
 
 void parse_options_set_short_length(Parse_Options opts, int short_length) {
 	opts->short_length = MIN(short_length, UNLIMITED_LEN);
+
+	lg_so_option_changed(opts,5);
 }
 
 int parse_options_get_short_length(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,5);
+
 	return opts->short_length;
 }
 
 void parse_options_set_all_short_connectors(Parse_Options opts, bool val) {
 	opts->all_short = val;
+
+	lg_so_option_changed(opts,6);
 }
 
 bool parse_options_get_all_short_connectors(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,6);
+
 	return opts->all_short;
 }
 
@@ -327,34 +384,50 @@ void parse_options_set_repeatable_rand(Parse_Options opts, bool val)
 	/* Zero is used to indicate repeatability. */
 	if (val) global_rand_state = 0;
 	else if (0 == global_rand_state) global_rand_state = 42;
+
+	lg_so_option_changed(opts,7);
 }
 
 bool parse_options_get_repeatable_rand(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,7);
+
 	return opts->repeatable_rand;
 }
 
 void parse_options_set_max_parse_time(Parse_Options opts, int dummy) {
 	opts->resources->max_parse_time = dummy;
+
+	lg_so_option_changed(opts,14);
 }
 
 int parse_options_get_max_parse_time(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,14);
+
 	return opts->resources->max_parse_time;
 }
 
 void parse_options_set_max_memory(Parse_Options opts, int dummy) {
 	opts->resources->max_memory = dummy;
+
+	lg_so_option_changed(opts,15);
 }
 
 int parse_options_get_max_memory(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,15);
+
 	return opts->resources->max_memory;
 }
 
 int parse_options_get_display_morphology(Parse_Options opts) {
+	if(opts->native_options)return lg_so_option_get(opts,11);
+
 	return opts->display_morphology;
 }
 
 void parse_options_set_display_morphology(Parse_Options opts, int dummy) {
 	opts->display_morphology = dummy;
+
+	lg_so_option_changed(opts,11);
 }
 
 bool parse_options_timer_expired(Parse_Options opts) {
@@ -386,12 +459,17 @@ static void free_dialect_info(dialect_info *dinfo)
 
 char * parse_options_get_dialect(Parse_Options opts)
 {
+	if(opts->native_options)return lg_so_option_text_get(opts,21);
+
 	return opts->dialect.conf;
 }
 
 void parse_options_set_dialect(Parse_Options opts, const char *dconf)
 {
+	if(lg_so_option_text(opts,21,dconf))return;
+
 	if (0 == strcmp(dconf, opts->dialect.conf)) return;
+	lg_md_cost_release(opts);
 	free_dialect_info(&opts->dialect);
 	opts->dialect.conf = strdup(dconf);
 }

@@ -196,6 +196,13 @@ struct Dictionary_s
 	Word_file *     word_file_header;
 	ConTable        contable;
 	Pool_desc *     Exp_pool;
+	bool native_dictionary; /* Entries/expressions owned by Lisp; root is a matching index. */
+	bool native_dictionary_error;
+	bool lisp_tree_pending; /* L-2.17a: words made in Lisp; root not made yet. */
+	bool lisp_condesc; /* L-2.14y: descriptor setup done in Lisp, which keeps its table. */
+	bool native_metadata;
+	bool lisp_patterns_pending; /* L-2.17d: patterns and affixes read in Lisp; no C copy yet. */
+	Dictionary patterns_owner;  /* The dictionary they belong to (an affix table's too), or NULL. */
 
 	/* Post-processing */
 	pp_knowledge  * base_knowledge;    /* Core post-processing rules */
@@ -241,4 +248,16 @@ static inline char *get_word_subscript(const char *word)
 #define get_word_subscript(word) _Generic((word), \
 	const char * : (const char *)(get_word_subscript)((word)), \
 	char *       :               (get_word_subscript)((word)))
+
+/* L-2.17d.  The word patterns (regex_root) and the affix classes of a
+ * dictionary may be Lisp's (src/word-patterns.lisp): a C reader of either
+ * takes the dictionary, or the affix table, through this, and Lisp gives C
+ * a copy then. */
+Dictionary lg_ap_make_views(Dictionary);
+static inline Dictionary lg_ap_views(Dictionary d)
+{
+	if ((d != NULL) && (d->patterns_owner != NULL) &&
+	    d->patterns_owner->lisp_patterns_pending) return lg_ap_make_views(d);
+	return d;
+}
 #endif /* _LG_DICT_COMMON_H_ */

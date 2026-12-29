@@ -147,7 +147,7 @@ static void set_condesc_length_limit(Dictionary dict, const Exp *e, int length_l
 	econlist = alloca(exp_num_con * sizeof(*econlist));
 	get_connectors_from_expression(econlist, e);
 
-	qsort(econlist, exp_num_con, sizeof(*econlist), condesc_by_uc_num);
+	lg_qsort(econlist, exp_num_con, sizeof(*econlist), condesc_by_uc_num);
 
 	/* Scan the expression connector list and set length_limit.
 	 * restart_cn is needed because several connectors in this list
@@ -430,7 +430,7 @@ static bool sort_condesc_by_uc_constring(Dictionary dict)
 		sdesc[i++] = condesc;
 	}
 
-	qsort(sdesc, ct->num_con, sizeof(*ct->sdesc), condesc_by_uc_constring);
+	lg_qsort(sdesc, ct->num_con, sizeof(*ct->sdesc), condesc_by_uc_constring);
 
 	/* Enumerate the connectors according to their UC part. */
 	int uc_num = 0;
@@ -472,9 +472,23 @@ static bool sort_condesc_by_uc_constring(Dictionary dict)
 	return true;
 }
 
+/* L-2.14y. The descriptor setup in Lisp (src/condesc.lisp): CD_SETUP
+ * computes what condesc_setup() computes and writes it into the C
+ * descriptors, which stay as the views; CD_RELEASE forgets the
+ * dictionary's Lisp table. */
+static int (*cd_setup)(Dictionary);
+static void (*cd_release)(Dictionary);
+link_public_api(void) lg_cd_callbacks(int (*s)(Dictionary), void (*r)(Dictionary));
+void lg_cd_callbacks(int (*s)(Dictionary), void (*r)(Dictionary))
+{ cd_setup=s; cd_release=r; }
+
 void condesc_delete(Dictionary dict)
 {
 	ConTable *ct = &dict->contable;
+
+	/* Lisp may also keep a table read from C's descriptors. */
+	if (cd_release) cd_release(dict);
+	dict->lisp_condesc = false;
 
 	free(ct->hdesc);
 	pool_delete(ct->desc_pool);
@@ -595,11 +609,62 @@ void condesc_init(Dictionary dict, size_t num_con)
 	ct->length_limit_def_next = &ct->length_limit_def;
 }
 
-void condesc_setup(Dictionary dict)
+bool condesc_setup(Dictionary dict)
 {
+	if (cd_setup)
+	{
+		if (cd_setup(dict) != 1)
+		{
+			prt_error("Error: Connector descriptor setup failed.\n");
+			return false;
+		}
+		dict->lisp_condesc = true;
+		condesc_length_limit_def_delete(&dict->contable);
+		return true;
+	}
 	sort_condesc_by_uc_constring(dict);
 	set_all_condesc_length_limit(dict);
 	free(dict->contable.sdesc);
+	return true;
 }
+
+#define CD_API(t,n,a) link_public_api(t) n a; t n a
+CD_API(size_t,lg_cd_size,(Dictionary d)) { return d->contable.size; }
+CD_API(size_t,lg_cd_num_con,(Dictionary d)) { return d->contable.num_con; }
+CD_API(size_t,lg_cd_num_uc,(Dictionary d)) { return d->contable.num_uc; }
+CD_API(void,lg_cd_set_num_uc,(Dictionary d,size_t n)) { d->contable.num_uc=n; }
+CD_API(condesc_t *,lg_cd_slot,(Dictionary d,size_t i)) { return d->contable.hdesc[i].desc; }
+CD_API(int,lg_cd_dynamic,(Dictionary d)) { return IS_DYNAMIC_DICT(d); }
+CD_API(const char *,lg_cd_dict_name,(Dictionary d)) { return d->name; }
+CD_API(int,lg_cd_lisp,(Dictionary d)) { return d->lisp_condesc; }
+CD_API(const char *,lg_cd_string,(condesc_t *c)) { return c->more->string; }
+/* FIELD: 0 uc_num, 1 flags, 2 uc_start, 3 uc_length, 4 length_limit,
+ * 5 con_num, 6 str_hash. */
+CD_API(unsigned int,lg_cd_get,(condesc_t *c,int field))
+{
+	switch (field) {
+	case 0: return c->uc_num; case 1: return c->more->flags;
+	case 2: return c->more->uc_start; case 3: return c->more->uc_length;
+	case 4: return c->more->length_limit; case 5: return c->con_num;
+	default: return c->more->str_hash;
+	}
+}
+CD_API(uint64_t,lg_cd_letters,(condesc_t *c)) { return c->lc_letters; }
+CD_API(uint64_t,lg_cd_mask,(condesc_t *c)) { return c->lc_mask; }
+CD_API(void,lg_cd_set,(condesc_t *c,unsigned int uc_num,uint64_t letters,uint64_t mask,
+                        unsigned int flags,unsigned int uc_start,unsigned int uc_length,
+                        unsigned int length_limit))
+{
+	c->uc_num=uc_num; c->lc_letters=letters; c->lc_mask=mask;
+	c->more->flags=flags; c->more->uc_start=uc_start; c->more->uc_length=uc_length;
+	c->more->length_limit=length_limit;
+}
+CD_API(length_limit_def_t *,lg_cd_lld,(Dictionary d)) { return d->contable.length_limit_def; }
+CD_API(length_limit_def_t *,lg_cd_lld_next,(length_limit_def_t *l)) { return l->next; }
+CD_API(int,lg_cd_lld_limit,(length_limit_def_t *l)) { return l->length_limit; }
+CD_API(const Exp *,lg_cd_lld_exp,(length_limit_def_t *l)) { return l->defexp; }
+/* The oracle of the connector match (tests/condesc-test.lisp). */
+CD_API(int,lg_cd_match,(condesc_t *a,condesc_t *b)) { return easy_match_desc(a,b); }
+
 
 /* ========================= END OF FILE ============================== */

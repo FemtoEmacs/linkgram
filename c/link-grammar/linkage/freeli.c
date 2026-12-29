@@ -12,6 +12,7 @@
 /*************************************************************************/
 
 #include "api-structures.h"
+#include "native-linkage-data.h"
 #include "linkage.h"
 #include "post-process/post-process.h" // for linkage_free_pp_info
 #include "tokenize/wordgraph.h"        // for gwordlist_free
@@ -20,6 +21,7 @@
 
 void free_linkage(Linkage linkage)
 {
+	lg_lk_release(linkage);
 	exfree((void *) linkage->word, sizeof(const char *) * linkage->num_words);
 	exfree(linkage->chosen_disjuncts, linkage->num_words * sizeof(Disjunct *));
 	free(linkage->link_array);
@@ -67,5 +69,8 @@ void partial_init_linkage(Sentence sent, Linkage lkg, unsigned int N_words)
 
 	lkg->disjunct_list_str = NULL;
 	lkg->pp_domains = NULL;
+	lkg->lisp_pp_names_id = 0;
+	lkg->native_linkage_id = 0;
+	lkg->lisp_views_pending = false;
 	lkg->sent = sent;
 }

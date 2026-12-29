@@ -54,9 +54,13 @@
   "A connector of a clause (Tconnector): its expression node (a connector),
 the next one, and the C connector made for it once (its tracon, shared by
 every clause that shares this tail)."
-  (exp (sb-sys:int-sap 0) :type sb-sys:system-area-pointer :read-only t)
+  ;; a C node, or a Lisp record (L-2.15d, src/native-disjuncts.lisp)
+  (exp (sb-sys:int-sap 0) :type t :read-only t)
   (next nil :type (or null tcon))
-  (tracon nil :type (or null sb-sys:system-area-pointer)))
+  (tracon nil :type (or null sb-sys:system-area-pointer))
+  ;; L-2.14q: the native builder's connector record for it, shared as the
+  ;; tracon is (src/native-disjuncts.lisp)
+  (nx nil))
 
 (defstruct (clause (:constructor make-clause (tcons totcost next)))
   "A clause: its connectors (TCONS, or NIL), their total cost, the next clause."
@@ -75,7 +79,7 @@ every clause that shares this tail)."
     (loop for e = e1 then (tcon-next e)
           while e
           do (let ((new (make-tcon (tcon-exp e) nil)))
-               (setf (tcon-tracon new) (tcon-tracon e)
+               (setf (tcon-tracon new) (tcon-tracon e) (tcon-nx new) (tcon-nx e)
                      (tcon-next prev) new
                      prev new)))
     (setf (tcon-next prev) e2)
@@ -163,6 +167,11 @@ every clause that shares this tail)."
                  (setf dis ndis))))
     dis))
 
+(declaim (type single-float *disjunct-cost-cutoff*))
+(defvar *disjunct-cost-cutoff* 0.0f0
+  "The disjunct cost limit of the sentence being built (lg-build-disjuncts
+records the one C gives).")
+
 (declaim (type fixnum *disjunct-builds*))
 (defvar *disjunct-builds* 0 "How many expressions the Lisp builder expanded.")
 
@@ -172,6 +181,7 @@ every clause that shares this tail)."
   (handler-case
       (let ((*exp-pos* 0))
         (incf *disjunct-builds*)
+        (setf *disjunct-cost-cutoff* cost-cutoff)
         (make-disjuncts sent (values (build-clause exp)) word gs cost-cutoff))
     (error (e)
       ;; nothing must unwind through C: no disjuncts, and the reason

@@ -1,3 +1,5 @@
+
+#include "native-sentence-data.h"
 /*************************************************************************/
 /* Copyright (c) 2004                                                    */
 /* Daniel Sleator, David Temperley, and John Lafferty                    */
@@ -89,6 +91,10 @@ struct Pset_bucket_struct
 
 struct extractor_s
 {
+	Sentence sent;
+	bool failed;
+	bool native_storage;
+	unsigned int native_table_size;
 	unsigned int   x_table_size;
 	unsigned int   log2_x_table_size; /* Not used */
 	Pset_bucket ** x_table;           /* Hash table */
@@ -102,6 +108,21 @@ struct extractor_s
 	unsigned int rand_state;
 };
 
+/* L-2.11: Lisp builds the forest and extracts links; C owns its storage. */
+typedef int (*lg_ex_build_fn)(extractor_t *,Sentence,fast_matcher_t *,count_context_t *,unsigned int,Parse_Options);
+typedef int (*lg_ex_links_fn)(extractor_t *,Linkage);
+typedef int (*lg_ex_mark_fn)(extractor_t *,bool *);
+typedef void (*lg_ex_release_fn)(extractor_t *);
+static lg_ex_build_fn lisp_ex_build;
+static lg_ex_links_fn lisp_ex_links;
+static lg_ex_mark_fn lisp_ex_mark;
+static lg_ex_release_fn lisp_ex_release;
+static bool native_forest_enabled;
+typedef int (*lg_ex_export_fn)(extractor_t *);
+static lg_ex_export_fn storage_forest_export;
+static TLS bool ex_verify;
+static TLS uint64_t ex_stats[13]; /* C/Lisp build, links, verified forests/links, failures, random/indexed links, marked. */
+static void ex_failed(extractor_t *p) {p->failed=true;p->sent->lisp_extraction_error=true;}
 /**
  * The first thing we do is we build a data structure to represent the
  * result of the entire parse search.  There will be a set of nodes
@@ -167,7 +188,7 @@ static int estimate_log2_table_size(Sentence sent)
 	 * pex->Pset_bucket_pool is almost exactly equal to the num elts
 	 * issued for sent->Table_tracon_pool.  This provides a better
 	 * estimate when parsing with MST, when the above is too low.  */
-	double ntracon = (double)pool_num_elements_issued(sent->Table_tracon_pool);
+	double ntracon = fmax(1.0,(double)pool_num_elements_issued(sent->Table_tracon_pool));
 	double ltra = log2(ntracon) + 1.0;  // + 1.0 because floor()
 
 	int log2_table_size = (int)floor(fmax(dj_est, ltra));
@@ -215,25 +236,27 @@ static size_t estimate_parse_choice_allocations(Sentence sent)
 /**
  * Allocate the parse info struct
  */
-extractor_t * extractor_new(Sentence sent)
+static extractor_t *extractor_new_storage(Sentence sent,bool native)
 {
 	extractor_t * pex = (extractor_t *) xalloc(sizeof(extractor_t));
 	memset(pex, 0, sizeof(extractor_t));
+	pex->sent=sent;
 	pex->rand_state = sent->rand_state;
 
 	/* Alloc the x_table */
 	int log2_table_size = estimate_log2_table_size(sent);
 	pex->log2_x_table_size = log2_table_size;
-	pex->x_table_size = (1 << log2_table_size);
+	pex->native_storage=native;pex->native_table_size=(1 << log2_table_size);
+	pex->x_table_size = native?0:pex->native_table_size;
 
-	pex->x_table = (Pset_bucket**) xalloc(pex->x_table_size * sizeof(Pset_bucket*));
-	memset(pex->x_table, 0, pex->x_table_size * sizeof(Pset_bucket*));
+	if(!native){pex->x_table = (Pset_bucket**) xalloc(pex->x_table_size * sizeof(Pset_bucket*));
+	memset(pex->x_table, 0, pex->x_table_size * sizeof(Pset_bucket*));}
 
 	// What's good for the goose is good for the gander.
 	// The pex->x_table_size is a good upper-bound estimate for how
 	// many buckets we will be allocating. Divide by four, based on
 	// the observed fill ratio.
-	size_t pbsze = pex->x_table_size / 4;
+	size_t pbsze = pex->native_table_size / 4;
 	pex->Pset_bucket_pool =
 		pool_new(__func__, "Pset_bucket",
 		         /*num_elements*/pbsze, sizeof(Pset_bucket),
@@ -248,6 +271,10 @@ extractor_t * extractor_new(Sentence sent)
 	return pex;
 }
 
+extractor_t *extractor_new(Sentence sent) {
+ return extractor_new_storage(sent,native_forest_enabled && lisp_ex_build && lisp_ex_links && lisp_ex_mark);
+}
+
 /**
  * Free the x_table memory by freeing the hash table pointers and the
  * memory pools of the Pset_bucket and Parse_choice elements.
@@ -255,6 +282,7 @@ extractor_t * extractor_new(Sentence sent)
 void free_extractor(extractor_t * pex)
 {
 	if (!pex) return;
+	if(lisp_ex_release)lisp_ex_release(pex);
 
 #ifdef DEBUG_X_TABLE
 	if (verbosity_level(D_EXTRACT))
@@ -475,6 +503,7 @@ Parse_set * mk_parse_set(fast_matcher_t *mchxt,
                  Connector *le, Connector *re, unsigned int null_count,
                  extractor_t * pex)
 {
+	if (mchxt->failed) return NULL;
 	if (!valid_nearest_words(le, re, lw, rw)) return NULL;
 
 	assert(null_count < 0x7fff, "Called with null_count < 0.");
@@ -611,6 +640,7 @@ Parse_set * mk_parse_set(fast_matcher_t *mchxt,
 			mlcr = get_cached_match_list(ctxt, 1, w, re);
 
 		size_t mlb = form_match_list(mchxt, w, le, lw, fml_re, rw, mlcl, mlcr);
+		if(mchxt->failed) return NULL;
 
 		for (size_t mle = mlb; get_match_list_element(mchxt, mle) != NULL; mle++)
 		{
@@ -779,7 +809,7 @@ static bool set_overflowed(extractor_t * pex)
  * This routine returns TRUE iff an overflow occurred.
  */
 
-bool build_parse_set(extractor_t* pex, Sentence sent,
+static bool build_parse_set_c(extractor_t* pex, Sentence sent,
                     fast_matcher_t *mchxt,
                     count_context_t *ctxt,
                     unsigned int null_count, Parse_Options opts)
@@ -954,7 +984,7 @@ static void list_random_links(Linkage lkg, unsigned int *rand_state,
  * sentence.  For this to work, you must have already called parse, and
  * already built the whole_set.
  */
-void extract_links(extractor_t * pex, Linkage lkg)
+static void extract_links_c(extractor_t * pex, Linkage lkg)
 {
 	int index = lkg->lifo.index;
 	if (index < 0)
@@ -984,7 +1014,7 @@ static void mark_used_disjunct(Parse_set *set, bool *disjunct_used)
 	}
 }
 
-void mark_used_disjuncts(extractor_t *pex, bool *disjunct_used)
+static void mark_used_disjuncts_c(extractor_t *pex, bool *disjunct_used)
 {
 	assert(pex->x_table != NULL, "x_table==NULL");
 
@@ -999,3 +1029,195 @@ void mark_used_disjuncts(extractor_t *pex, bool *disjunct_used)
 #ifdef PC_DISPLAY
 #include "pc-display.c"
 #endif
+
+static bool ex_same_key(const Parse_set *a,const Parse_set *b) {
+ if(!a || !b)return a==b;
+ return a->le==b->le && a->re==b->re && a->lw==b->lw && a->rw==b->rw && a->null_count==b->null_count;
+}
+static bool ex_same_forest(extractor_t *a,extractor_t *b) {
+ if(a->x_table_size!=b->x_table_size || !ex_same_key(a->parse_set,b->parse_set))return false;
+ for(unsigned int i=0;i<a->x_table_size;i++) {
+  Pset_bucket *x=a->x_table[i],*y=b->x_table[i];
+  for(;x && y;x=x->next,y=y->next) {
+   Parse_set *s=&x->set,*t=&y->set;
+   if(!ex_same_key(s,t) || s->count!=t->count || s->num_pc!=t->num_pc)return false;
+   Parse_choice *p=s->first,*q=t->first;
+   for(;p && q;p=p->next,q=q->next)
+    if(p->md!=q->md || p->l_id!=q->l_id || p->r_id!=q->r_id ||
+       !ex_same_key(p->set[0],q->set[0]) || !ex_same_key(p->set[1],q->set[1]))return false;
+   if(p || q)return false;
+  }
+  if(x || y)return false;
+ }
+ return true;
+}
+static bool ex_ensure_native_mirror(extractor_t *p) {
+ if(!p->native_storage || p->parse_set)return true;
+ if(!p->x_table_size){p->x_table_size=p->native_table_size;p->x_table=calloc(p->x_table_size,sizeof(*p->x_table));}
+ if(!storage_forest_export || storage_forest_export(p)<0){ex_failed(p);return false;}
+ return true;
+}
+bool build_parse_set(extractor_t *p,Sentence s,fast_matcher_t *m,count_context_t *c,unsigned int nc,Parse_Options o) {
+ p->words=s->word;p->islands_ok=o->islands_ok;
+ p->native_storage=native_forest_enabled && lisp_ex_build && lisp_ex_links && lisp_ex_mark;
+ if(p->x_table_size)p->native_table_size=p->x_table_size;
+ if(p->native_storage && !ex_verify){xfree(p->x_table,p->x_table_size*sizeof(*p->x_table));p->x_table=NULL;p->x_table_size=0;}
+ if(!p->native_storage && !p->x_table_size){p->x_table_size=p->native_table_size;p->x_table=calloc(p->x_table_size,sizeof(*p->x_table));}
+ extractor_t *oracle=NULL;bool expected=false;
+ if(ex_verify && lisp_ex_build) {
+  oracle=extractor_new_storage(s,false);expected=build_parse_set_c(oracle,s,m,c,nc,o);
+  if(s->lisp_fast_match_error) {free_extractor(oracle);return false;}
+ }
+ int result;
+ if(lisp_ex_build) {ex_stats[1]++;result=lisp_ex_build(p,s,m,c,nc,o);if(result<0)ex_failed(p);}
+ else {ex_stats[0]++;result=build_parse_set_c(p,s,m,c,nc,o);}
+ if(oracle) {
+  if(p->native_storage && !p->failed)ex_ensure_native_mirror(p);
+  if(!p->failed && !s->lisp_fast_match_error) {
+   if(result!=(int)expected || !ex_same_forest(p,oracle)) {
+    ex_stats[6]++;ex_failed(p);prt_error("Lisp extraction forest differs from C\n");
+   } else {
+    ex_stats[4]++;if(result)ex_stats[12]++;
+    for(unsigned int h=0;h<p->x_table_size;h++)for(Pset_bucket *b=p->x_table[h];b;b=b->next) {
+     ex_stats[10]++;ex_stats[11]+=b->set.num_pc;
+    }
+   }
+  }
+  free_extractor(oracle);
+ }
+ return result>0;
+}
+void extract_links(extractor_t *p,Linkage lkg) {
+ if(p->failed)return;
+ if(p->native_storage && (ex_verify || !lisp_ex_links) && !ex_ensure_native_mirror(p))return;
+ if(!lisp_ex_links) {ex_stats[2]++;extract_links_c(p,lkg);return;}
+ unsigned int initial_p=p->rand_state,initial_s=lkg->sent->rand_state,expected_p=0,expected_s=0;
+ struct Linkage_s oracle={0};
+ if(ex_verify) {
+  oracle=*lkg;oracle.link_array=calloc(lkg->lasz,sizeof(Link));
+  memcpy(oracle.link_array,lkg->link_array,lkg->num_links*sizeof(Link));
+  oracle.chosen_disjuncts=malloc(lkg->cdsz*sizeof(*oracle.chosen_disjuncts));
+  memcpy(oracle.chosen_disjuncts,lkg->chosen_disjuncts,lkg->cdsz*sizeof(*oracle.chosen_disjuncts));
+  bool old_shadow=lg_so_rand_shadow(true);extract_links_c(p,&oracle);lg_so_rand_shadow(old_shadow);expected_p=p->rand_state;expected_s=lkg->sent->rand_state;
+  p->rand_state=initial_p;lkg->sent->rand_state=initial_s;
+ }
+ ex_stats[3]++;ex_stats[lkg->lifo.index<0?7:8]++;
+ if(lisp_ex_links(p,lkg)<0)ex_failed(p);
+ if(ex_verify) {
+  if(!p->failed) {
+   bool same=lkg->num_links==oracle.num_links && p->rand_state==expected_p && lkg->sent->rand_state==expected_s;
+   if(same)same=memcmp(lkg->chosen_disjuncts,oracle.chosen_disjuncts,lkg->cdsz*sizeof(*oracle.chosen_disjuncts))==0;
+   for(uint32_t i=0;i<lkg->num_links && same;i++) {
+    Link *a=&lkg->link_array[i],*b=&oracle.link_array[i];
+    same=a->lw==b->lw && a->rw==b->rw && a->lc==b->lc && a->rc==b->rc;
+   }
+   if(same)ex_stats[5]++;
+   else {ex_stats[6]++;ex_failed(p);prt_error("Lisp extracted links or random state differ from C\n");}
+  }
+  free(oracle.link_array);free(oracle.chosen_disjuncts);
+ }
+ if(p->failed) {p->rand_state=initial_p;lkg->sent->rand_state=initial_s;}
+}
+void mark_used_disjuncts(extractor_t *p,bool *used) {
+ if(p->failed)return;
+ if(p->native_storage && !lisp_ex_mark && !ex_ensure_native_mirror(p))return;
+ if(lisp_ex_mark) {if(lisp_ex_mark(p,used)<0)ex_failed(p);else ex_stats[9]++;}
+ else mark_used_disjuncts_c(p,used);
+}
+#define EX_API(ret,name,args) link_public_api(ret) name args;ret name args
+EX_API(void,lg_set_extraction,(lg_ex_build_fn b,lg_ex_links_fn l,lg_ex_mark_fn m,lg_ex_release_fn r)) {lisp_ex_build=b;lisp_ex_links=l;lisp_ex_mark=m;lisp_ex_release=r;}
+EX_API(Sentence,lg_ex_sentence,(extractor_t *p)) {return p->sent;}
+EX_API(int,lg_ex_failed,(extractor_t *p)) {return p->failed || p->sent->lisp_fast_match_error;}
+/* L-2.15h: where lg_ex_failed() reads, for Lisp to read it without a call. */
+EX_API(int,lg_ex_offset,(int k)) {switch(k){case 0:return (int)offsetof(extractor_t,failed);case 1:return (int)offsetof(extractor_t,sent);case 2:return (int)sizeof(bool);default:abort();}}
+EX_API(Parse_set *,lg_ex_lookup,(extractor_t *p,int lw,int rw,Connector *le,Connector *re,unsigned int nc)) {Pset_bucket *b=x_table_pointer(lw,rw,le,re,nc,p);return b?&b->set:NULL;}
+EX_API(Parse_set *,lg_ex_store,(extractor_t *p,int lw,int rw,Connector *le,Connector *re,unsigned int nc)) {return &x_table_store(lw,rw,le,re,nc,p)->set;}
+EX_API(void,lg_ex_count,(Parse_set *s,int n)) {s->count=n;}
+EX_API(void,lg_ex_record,(extractor_t *p,Parse_set *s,Parse_set *l,Connector *lc,Parse_set *r,Connector *rc,Disjunct *d)) {record_choice(l,lc,r,rc,d,s,p);}
+EX_API(void,lg_ex_root_set,(extractor_t *p,Parse_set *s)) {p->parse_set=s;}
+EX_API(Parse_set *,lg_ex_root,(extractor_t *p)) {return p->parse_set;}
+EX_API(int,lg_ex_set_int,(Parse_set *s,int f)) {
+ switch(f){case 0:return s->count;case 1:return s->lw;case 2:return s->rw;case 3:return s->null_count;case 4:return s->num_pc;default:abort();}
+}
+EX_API(void *,lg_ex_set_ptr,(Parse_set *s,int f)) {switch(f){case 0:return s->le;case 1:return s->re;case 2:return s->first;default:abort();}}
+EX_API(void *,lg_ex_choice_ptr,(Parse_choice *p,int f)) {switch(f){case 0:return p->next;case 1:return p->set[0];case 2:return p->set[1];case 3:return p->md;default:abort();}}
+EX_API(int,lg_ex_choice_id,(Parse_choice *p,int dir)) {return dir?p->r_id:p->l_id;}
+EX_API(int,lg_ex_connector_id,(Connector *c)) {return c->tracon_id;}
+EX_API(unsigned int,lg_ex_table_size,(extractor_t *p)) {return p->x_table_size;}
+EX_API(Parse_set *,lg_ex_head,(extractor_t *p,unsigned int i)) {Pset_bucket *b=p->x_table[i];return b?&b->set:NULL;}
+EX_API(Parse_set *,lg_ex_next,(Parse_set *s)) {Pset_bucket *b=(Pset_bucket *)s;return b->next?&b->next->set:NULL;}
+EX_API(int,lg_ex_index,(Linkage l)) {return l->lifo.index;}
+EX_API(unsigned int,lg_ex_rand,(extractor_t *p)) {return p->rand_state;}
+EX_API(void,lg_ex_rand_set,(extractor_t *p,unsigned int n)) {p->rand_state=n;}
+EX_API(void,lg_ex_sent_rand_set,(Linkage l,unsigned int n)) {l->sent->rand_state=n;}
+EX_API(int,lg_ex_chosen,(Linkage l,int w,Disjunct *d)) {if(w<0 || (size_t)w>=l->cdsz)return -1;l->chosen_disjuncts[w]=d;return 0;}
+EX_API(int,lg_ex_link,(Linkage l,int lw,int rw,Connector *lc,Connector *rc)) {if(l->num_links>=l->lasz)return -1;Link *a=&l->link_array[l->num_links++];a->lw=lw;a->rw=rw;a->lc=lc;a->rc=rc;return 0;}
+EX_API(int,lg_ex_ordinal,(Disjunct *d)) {return d->ordinal;}
+EX_API(int,lg_ex_used,(extractor_t *p,bool *a,int i)) {if(i<0 || (unsigned int)i>=p->sent->wildcard_word_num_disjuncts)return -1;a[i]=true;return 0;}
+EX_API(void,lg_ex_verify,(int on)) {ex_verify=!!on;}
+/* L-2.14s: the native parse (src/native-parse.lisp) runs only when C does
+ * not build its own forest to compare. */
+EX_API(int,lg_ex_verifying,(void)) {return ex_verify;}
+EX_API(void,lg_ex_reset_stats,(void)) {memset(ex_stats,0,sizeof(ex_stats));}
+EX_API(uint64_t,lg_ex_stat,(int i)) {return ex_stats[i];}
+EX_API(uint64_t,lg_ex_rand_oracle,(unsigned int seed)) {unsigned int n=seed;unsigned int r=lg_so_rand_c(&n);return ((uint64_t)n<<32)|r;}
+EX_API(Parse_set *,lg_ex_entry,(extractor_t *p,Parse_set *previous)) {
+ unsigned int i=0;
+ if(previous) {
+  Pset_bucket *b=(Pset_bucket *)previous;if(b->next)return &b->next->set;
+  int lw=previous->lw==255?-1:previous->lw;
+  i=(pair_hash(lw,previous->rw,previous->le->tracon_id,previous->re->tracon_id,previous->null_count)&(p->x_table_size-1))+1;
+ }
+ for(;i<p->x_table_size;i++)if(p->x_table[i])return &p->x_table[i]->set;
+ return NULL;
+}
+EX_API(void,lg_ex_test_seed,(Sentence s,unsigned int n)) {s->rand_state=n;lg_so_sentence_changed(s,7);}
+EX_API(unsigned int,lg_ex_test_seed_get,(Sentence s)) {return s->rand_state;}
+EX_API(int,lg_ex_test_mutate_link,(Linkage l)) {if(!l->num_links)return 0;l->link_array[0].rw=(l->link_array[0].rw+1)%l->sent->length;return 1;}
+/* Tiny forests exercise indexed selection, overflow and RNG without large
+ * ambiguous sentences. Storage is native; all extraction still uses the
+ * ordinary public dispatcher and its C-oracle comparison. */
+typedef struct {extractor_t *p;struct Sentence_s sent;struct Linkage_s link;Disjunct d[2];Connector con[4];} ex_fixture;
+EX_API(ex_fixture *,lg_ex_fixture,(int left_count,int right_count)) {
+ ex_fixture *f=calloc(1,sizeof(*f));f->sent.length=3;f->sent.wildcard_word_num_disjuncts=2;
+ f->sent.word=calloc(3,sizeof(Word));f->p=calloc(1,sizeof(*f->p));extractor_t *p=f->p;
+ p->sent=&f->sent;p->words=f->sent.word;p->x_table_size=16;p->x_table=calloc(16,sizeof(*p->x_table));
+ p->Pset_bucket_pool=pool_new(__func__,"fixture sets",16,sizeof(Pset_bucket),false,false,false);
+ p->Parse_choice_pool=pool_new(__func__,"fixture choices",16,sizeof(Parse_choice),false,false,false);
+ for(int i=0;i<4;i++)f->con[i].tracon_id=300+i;
+ for(int i=0;i<2;i++) {f->d[i].left=&f->con[1];f->d[i].right=&f->con[2];f->d[i].ordinal=i;}
+ Parse_set *l=&x_table_store(0,1,&f->con[0],&f->con[1],0,p)->set;l->count=left_count;
+ Parse_set *r=&x_table_store(1,2,&f->con[2],&f->con[3],0,p)->set;r->count=right_count;
+ Parse_set *root=&x_table_store(0,2,&f->con[0],&f->con[3],0,p)->set;
+ int64_t count=(int64_t)2*left_count*right_count;root->count=count>INT_MAX?INT_MAX:count;
+ record_choice(l,&f->con[1],r,&f->con[2],&f->d[0],root,p);
+ record_choice(l,&f->con[1],r,&f->con[2],&f->d[1],root,p);p->parse_set=root;
+ f->link.sent=&f->sent;f->link.num_words=3;f->link.cdsz=3;f->link.lasz=8;
+ f->link.chosen_disjuncts=calloc(3,sizeof(Disjunct *));f->link.link_array=calloc(8,sizeof(Link));return f;
+}
+EX_API(extractor_t *,lg_ex_fixture_pex,(ex_fixture *f)) {return f->p;}
+EX_API(int,lg_ex_fixture_overflow,(ex_fixture *f)) {return set_overflowed(f->p);}
+EX_API(int,lg_ex_fixture_run,(ex_fixture *f,int index,unsigned int seed)) {
+ f->p->failed=false;f->sent.lisp_extraction_error=false;f->p->rand_state=f->sent.rand_state=seed;
+ f->link.num_links=0;f->link.lifo.index=index;memset(f->link.chosen_disjuncts,0,3*sizeof(Disjunct *));
+ extract_links(f->p,&f->link);return f->p->failed?-1:(int)f->link.num_links;
+}
+EX_API(int,lg_ex_fixture_choice,(ex_fixture *f)) {
+ Disjunct *d=f->link.chosen_disjuncts[1];return d?(int)(d-f->d):-1;
+}
+EX_API(int,lg_ex_fixture_mark,(ex_fixture *f)) {
+ bool expected[2]={false},actual[2]={false};mark_used_disjuncts_c(f->p,expected);mark_used_disjuncts(f->p,actual);
+ return !f->p->failed && !memcmp(expected,actual,sizeof(expected)) && actual[0] && actual[1];
+}
+EX_API(void,lg_ex_fixture_free,(ex_fixture *f)) {
+ free_extractor(f->p);free(f->link.chosen_disjuncts);free(f->link.link_array);free(f->sent.word);free(f);
+}
+#undef EX_API
+#undef EX_API
+
+link_public_api(void) lg_set_extraction_storage(int on,lg_ex_export_fn fn);
+void lg_set_extraction_storage(int on,lg_ex_export_fn fn) {native_forest_enabled=!!on;storage_forest_export=fn;}
+link_public_api(int) lg_ex_native_storage(extractor_t *p);
+int lg_ex_native_storage(extractor_t *p) {return p->native_storage;}
+link_public_api(unsigned int) lg_ex_storage_records(extractor_t *p,int choice);
+unsigned int lg_ex_storage_records(extractor_t *p,int choice) {return pool_num_elements_issued(choice?p->Parse_choice_pool:p->Pset_bucket_pool);}

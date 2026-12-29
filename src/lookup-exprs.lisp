@@ -38,6 +38,18 @@
 (defsap %lx-new-exp "lg_lx_new_exp" sb-sys:system-area-pointer (s :sap) (type sb-alien:int) (first :sap))
 (defsap %lx-zzz-connector "lg_lx_zzz_connector" sb-sys:system-area-pointer (s :sap))
 (defvar *sentences-looked-up* 0)
+;; L-2.14x: src/word-index.lisp, loaded later
+(declaim (ftype (function (string boolean sb-sys:system-area-pointer function) boolean) wi-map-entries))
+;; L-2.15d: the sentence's expressions as Lisp records (src/sentence-expressions.lisp)
+(defvar *se-pending* (make-hash-table :test 'eql)
+  "The Lisp expressions of each sentence's X nodes (by the sentence's and
+the node's addresses), from the lookup until the tokenizer's import.")
+(defvar *se-lookup* nil "T while the lookup of *SENT* makes Lisp expressions.")
+(defvar *se-zzz* nil "The descriptor of the ZZZ connector, for *SENT*'s lookup.")
+;; The functions of src/sentence-expressions.lisp, loaded later, are called
+;; through their names.
+(declaim (ftype (function () t) se-zzz))
+(defsap %lx-dict "lg_lx_dict" sb-sys:system-area-pointer (s :sap))
 
 (defun lx-copy-exp (e opts)
   "copy_Exp: duplicate each operand, preserving its order and dialect cost."
@@ -55,9 +67,10 @@
         (unless (null-sap last) (%lx-enext last +null+))))
     copy))
 (defun lx-word-expressions (w replacement opts generation)
-  "Look up a token or its guessed class, reversing entries as C does."
-  (let* ((word (%tok-subword w)) (wild (and generation (search "\\*" word)))
-         (categories (and wild (string= word "\\*"))) (head +null+))
+  "Look up a token or its guessed class, reversing entries as C does.
+L-2.15f: for a record W (TD-WORD), its X nodes are records (TD-X)."
+  (let* ((word (tok-subword w)) (wild (and generation (search "\\*" word)))
+         (categories (and wild (string= word "\\*"))) (head (if *tg* nil +null+)))
     (if categories
         (progn
           (assert (plusp (%lx-categories *sent*)))
@@ -68,19 +81,41 @@
                                 (let ((slash (position #\\ word)))
                                   (concatenate 'string (subseq word 0 slash) (subseq word (1+ slash))))
                                 (or replacement word)))
-               (entries (%lx-lookup *sent* lookup-text (if wild 1 0))))
-          (unwind-protect
-               (loop for dn = entries then (%lx-next dn) until (null-sap dn) do
-                 (let* ((name (%lx-name dn))
-                        (text (when replacement (c-string name)))
-                        (mark (and text (position +subscript-mark+ text :from-end t)))
-                        (name (if replacement
-                                  (%lx-intern *sent* (concatenate 'string word (if mark (subseq text mark) "")) 0)
-                                  name)))
-                   (setf head (%lx-new *sent* w name (lx-copy-exp (%lx-exp dn) opts) head))))
-            (%lx-free *sent* entries))))
+               (add (lambda (name copy)
+                      (if *tg*
+                          ;; L-2.15f: a record, with the expression's record
+                          (let* ((text (if (stringp name) name (c-string name)))
+                                 (mark (and replacement (position +subscript-mark+ text :from-end t))))
+                            (setf head (make-td-x :text (if replacement
+                                                            (concatenate 'string word (if mark (subseq text mark) ""))
+                                                            text)
+                                                  :word w
+                                                  :expression (if (funcall 'se-record-p copy) copy
+                                                                  (funcall 'se-import-expression copy))
+                                                  :next head)))
+                      (let* ((text (when replacement (c-string name)))
+                             (mark (and text (position +subscript-mark+ text :from-end t)))
+                             (name (if replacement
+                                       (%lx-intern *sent* (concatenate 'string word (if mark (subseq text mark) "")) 0)
+                                       name)))
+                        ;; a Lisp record (L-2.15d) is kept beside the C node
+                        (if (funcall 'se-record-p copy)
+                            (progn (setf head (%lx-new *sent* w name +null+ head))
+                                   (funcall 'se-set-x-expression head copy))
+                            (setf head (%lx-new *sent* w name copy head))))))))
+          ;; L-2.14x: the Lisp word index (src/word-index.lisp), whose
+          ;; copies are made from the dictionary's Lisp records (L-2.15c),
+          ;; as Lisp records (L-2.15d); or C's
+          (unless (if *se-lookup*
+                      (funcall 'se-map-entries lookup-text (and wild t) opts add)
+                      (wi-map-entries lookup-text (and wild t) opts add))
+            (let ((entries (%lx-lookup *sent* lookup-text (if wild 1 0))))
+              (unwind-protect
+                   (loop for dn = entries then (%lx-next dn) until (null-sap dn) do
+                     (funcall add (%lx-name dn) (lx-copy-exp (%lx-exp dn) opts)))
+                (%lx-free *sent* entries))))))
     ;; The C oracle asserts here too, including its empty wildcard case.
-    (assert (not (null-sap head)) () "No expressions for ~S" word)
+    (assert (not (gnull-p head)) () "No expressions for ~S" word)
     head))
 (defun lx-has-empty-connector (exp depth zzz)
   (cond ((= (%exp-type exp) +connector-type+)
@@ -93,39 +128,72 @@
   (%lx-new-exp *sent* type a))
 (defun lx-add-empty (x)
   "A quote needs the preceding word to offer an optional ZZZ+ link."
-  (unless (or (null-sap x) (= (%lx-xtype x) +mt-wall+))
+  (when (td-x-p x)
+    ;; L-2.15f: X nodes as records
+    (unless (= (svref (td-word-fields (td-x-word x)) 2) +mt-wall+)
+      (loop for node = x then (td-x-next node) while node do
+        (unless (wg-stem-p (td-x-text node))
+          (setf (td-x-expression node) (funcall 'se-with-empty (td-x-expression node) (se-zzz))))))
+    (return-from lx-add-empty))
+  (unless (or (gnull-p x) (= (%lx-xtype x) +mt-wall+))
     (loop for node = x then (%lx-xnext node) until (null-sap node) do
       (unless (wg-stem-p (%lx-xstring node))
+       (let ((e (funcall 'se-x-expression node)))
+        (if (funcall 'se-record-p e)
+            (funcall 'se-set-x-expression node (funcall 'se-with-empty e (se-zzz)))
         (let* ((connector (%lx-zzz-connector *sent*))
                (zero (%lx-new-exp *sent* +and-type+ +null+))
                (optional (lx-join +or-type+ zero connector)))
-          (%lx-set-xexp node (lx-join +and-type+ optional (%lx-xexp node))))))))
+          (%lx-set-xexp node (lx-join +and-type+ optional (%lx-xexp node))))))))))
 (defun lx-catenate (a b)
-  (if (null-sap a) b
+  (when (or (td-x-p a) (td-x-p b))
+    ;; L-2.15f: X nodes as records
+    (return-from lx-catenate
+      (if (null a) b
+          (progn (loop for x = a then (td-x-next x) unless (td-x-next x) do (setf (td-x-next x) b) (return))
+                 a))))
+  (if (gnull-p a) b
       (progn
         (loop for x = a then (%lx-xnext x) when (null-sap (%lx-xnext x)) do
           (%lx-set-xnext x b) (return))
         a)))
+(declaim (ftype (function (sb-sys:system-area-pointer) sb-sys:system-area-pointer) lx-zzz))
+(defun lx-zzz (sent)
+  "The dictionary's ZZZ connector name (C's string), or a null pointer."
+  (if *ls* (sb-sys:int-sap (sf-zzz (ls-facts *ls*))) (%lx-zzz sent)))
+(defun se-zzz ()
+  "The ZZZ connector's descriptor (*SENT*'s dictionary), once per lookup."
+  (or *se-zzz* (setf *se-zzz* (funcall 'se-descriptor-named (funcall 'sentence-condescs *sent*) (c-string (lx-zzz *sent*))))))
+(declaim (ftype (function (fixnum) t) lx-slot-x) (ftype (function (fixnum t) t) lx-set-slot-x))
+(defun lx-slot-x (i)
+  "Slot I's X nodes: records (L-2.15f) or C's."
+  (if *tg* (td-slot-expressions (tg-slot i)) (%lx-slot *sent* i)))
+(defun lx-set-slot-x (i x)
+  (if *tg* (setf (td-slot-expressions (tg-slot i)) x) (%lx-set-slot *sent* i x)))
 (defun lookup-expressions (sent opts)
   "Finish tokenization: alternatives, dictionary rules, guesses and quotes."
   (incf *sentences-looked-up*)
-  (let* ((*sent* sent) (flags (%lx-flags sent)) (generation (logtest flags 4))
-         (zzz (%lx-zzz sent)) (unknown nil) (n (%wg-length sent)))
+  (remhash (sb-sys:sap-int sent) *se-pending*)
+  (let* ((*sent* sent) (*tg* (tg-for sent))
+         (*se-lookup* (funcall 'se-mode-p sent)) (*se-zzz* nil)
+         (flags (if *ls* (sf-lookup-flags (ls-facts *ls*)) (%lx-flags sent))) (generation (logtest flags 4))
+         (zzz (lx-zzz sent)) (unknown nil) (n (g-length)))
+    (when *se-lookup* (incf (symbol-value '*se-lookups*)))
     (dotimes (i n)
-      (loop for j from 0 for w = (%lx-gword sent i j) until (null-sap w) do (%lx-alt sent i w)))
-    (%lx-begin sent)
+      (loop for j from 0 for w = (g-slot-word i j) until (gnull-p w) do (g-slot-alternative i w)))
+    (unless *ls* (%lx-begin sent))
     (unwind-protect
          (dotimes (i n)
            (let ((zzz-added 0))
-             (loop for j from 0 for w = (%lx-gword sent i j) until (null-sap w) do
-               (let* ((word (%tok-subword w)) (status (%tok-status w))
+             (loop for j from 0 for w = (g-slot-word i j) until (gnull-p w) do
+               (let* ((word (tok-subword w)) (status (tok-status w))
                       (we (cond
                             ((logtest status +ws-indict+) (lx-word-expressions w nil opts generation))
-                            ((logtest status +ws-regex+) (lx-word-expressions w (c-string (%tok-regex-name w)) opts generation))
+                            ((logtest status +ws-regex+) (lx-word-expressions w (tok-regex-text w) opts generation))
                             ((and generation (search "\\*" word))
                              (prog1 (lx-word-expressions w nil opts generation) (setf (wi w 0) +ws-indict+)))
                             ((= (logand flags 3) 3)
-                             (prog1 (lx-word-expressions w "<UNKNOWN-WORD>" opts generation) (%tok-add-status w 1)))
+                             (prog1 (lx-word-expressions w "<UNKNOWN-WORD>" opts generation) (tok-add-status w 1)))
                             (t
                              (%dict-message (if (word-is-known-p word)
                                                 (format nil "Internal Error: Word '~A' has bad status~%" word)
@@ -133,10 +201,13 @@
                              (setf unknown t) nil))))
                  (when we
                    (when (and (/= i zzz-added) (not (null-sap zzz))
-                              (lx-has-empty-connector (%lx-xexp we) 2 (c-string zzz)))
-                     (lx-add-empty (%lx-slot sent (1- i))) (setf zzz-added i))
-                   (%lx-set-slot sent i (lx-catenate (%lx-slot sent i) we)))))))
-      (%lx-end sent))
+                              (let ((e (if *tg* (td-x-expression we) (funcall 'se-x-expression we))))
+                                (if (funcall 'se-record-p e)
+                                    (funcall 'se-has-empty-connector e 2 (se-zzz))
+                                    (lx-has-empty-connector e 2 (c-string zzz)))))
+                     (lx-add-empty (lx-slot-x (1- i))) (setf zzz-added i))
+                   (lx-set-slot-x i (lx-catenate (lx-slot-x i) we)))))))
+      (unless *ls* (%lx-end sent)))
     (not unknown)))
 (sb-alien::define-alien-callable lg-lookup-expressions sb-alien:int
     ((sent sb-sys:system-area-pointer) (opts sb-sys:system-area-pointer))

@@ -23,5 +23,6 @@ bool read_dictionary(Dictionary dict, const char *input);
 
 void insert_list(Dictionary dict, Dict_node * p, int l);
 void free_insert_list(Dict_node *ilist);
+unsigned int exptag_macro_add(Dictionary dict, const char *tag);
 
 #endif /* _LG_READ_DICT_H_ */

@@ -57,7 +57,7 @@ COMMENT        ^[\ \t]*;.*$
 
 /************************ exported functions ******************************/
 
-void pp_lexer_close(PPLexTable *lt)
+void pp_lexer_close_c(PPLexTable *lt)
 {
   int i;
   pp_label_node *node,*next;
@@ -78,7 +78,7 @@ void pp_lexer_close(PPLexTable *lt)
   free(lt);
 }
 
-PPLexTable *pp_lexer_open(FILE *f)
+PPLexTable *pp_lexer_open_c(FILE *f)
 {
   PPLexTable *lt;
   bool yylex_ok = false;
@@ -98,13 +98,13 @@ PPLexTable *pp_lexer_open(FILE *f)
 
   if (!yylex_ok)
   {
-    pp_lexer_close(lt);
+    pp_lexer_close_c(lt);
     return NULL;
   }
   return lt;
 }
 
-int pp_lexer_set_label(PPLexTable *lt, const char *label)
+int pp_lexer_set_label_c(PPLexTable *lt, const char *label)
 {
   /* set lexer state to first node of this label */
   lt->idx_of_active_label = get_index_of_label(lt, label);
@@ -113,7 +113,7 @@ int pp_lexer_set_label(PPLexTable *lt, const char *label)
   return 1;
 }
 
-int pp_lexer_count_tokens_of_label(PPLexTable *lt)
+int pp_lexer_count_tokens_of_label_c(PPLexTable *lt)
 {
   /* counts all tokens, even the commas */
   int n;
@@ -129,7 +129,7 @@ int pp_lexer_count_tokens_of_label(PPLexTable *lt)
 
 
 /** Retrieves next token of set label, or NULL if list exhausted. */
-const char *pp_lexer_get_next_token_of_label(PPLexTable *lt)
+const char *pp_lexer_get_next_token_of_label_c(PPLexTable *lt)
 {
   if (lt->current_node_of_active_label == NULL) return NULL;
   const char *p = lt->current_node_of_active_label->str;
@@ -137,7 +137,7 @@ const char *pp_lexer_get_next_token_of_label(PPLexTable *lt)
   return p;
 }
 
-int pp_lexer_count_commas_of_label(PPLexTable *lt)
+int pp_lexer_count_commas_of_label_c(PPLexTable *lt)
 {
   int n;
   pp_label_node *p;
@@ -151,7 +151,7 @@ int pp_lexer_count_commas_of_label(PPLexTable *lt)
   return n;
 }
 
-const char **pp_lexer_get_next_group_of_tokens_of_label(PPLexTable *lt, size_t *n_tokens)
+const char **pp_lexer_get_next_group_of_tokens_of_label_c(PPLexTable *lt, size_t *n_tokens)
 {
   /* all tokens until next comma, null-terminated */
   int n;
@@ -193,6 +193,8 @@ static void setup(PPLexTable *lt)
       lt->last_node_of_label[i] = NULL;
       lt->labels[i] = NULL;
     }
+  lt->native=false;lt->failed=false;lt->bridge_token=NULL;
+  lt->idx_of_active_label=-1;lt->current_node_of_active_label=NULL;
   lt->string_set = string_set_create();
   lt->tokens = NULL;
   lt->extents = 0;
@@ -315,3 +317,89 @@ static int get_index_of_label(PPLexTable *lt, const char *label)
     if (!strcmp(lt->labels[i], label)) return i;
   return -1;
 }
+
+/* L-2.14g: Lisp owns labels/tokens; C receives only requested reader views. */
+typedef int (*lg_pk_open_fn)(PPLexTable *,const unsigned char *,size_t);
+typedef int (*lg_pk_read_fn)(PPLexTable *,int,int,const char *);
+typedef void (*lg_pk_release_fn)(PPLexTable *);
+static lg_pk_open_fn lisp_pk_open;
+static lg_pk_read_fn lisp_pk_read;
+static lg_pk_release_fn lisp_pk_release;
+static bool native_pk_enabled;
+static int pk_read(PPLexTable *lt,int op,int index,const char *text) {
+ if(lt->failed)return -2;
+ int result=lisp_pk_read?lisp_pk_read(lt,op,index,text):-2;
+ if(result==-2)lt->failed=true;
+ return result;
+}
+void pp_lexer_close(PPLexTable *lt) {
+ if(!lt)return;
+ if(!lt->native){pp_lexer_close_c(lt);return;}
+ if(lisp_pk_release)lisp_pk_release(lt);
+ if(lt->string_set)string_set_delete(lt->string_set);
+ free(lt->tokens);free(lt);
+}
+static PPLexTable *pk_open_native(FILE *f) {
+ PPLexTable *lt=calloc(1,sizeof(*lt));lt->native=true;lt->idx_of_active_label=-1;
+ size_t n=0,cap=4096;unsigned char *text=malloc(cap);
+ for(;;){if(n==cap){cap*=2;text=realloc(text,cap);}size_t got=fread(text+n,1,cap-n,f);n+=got;if(!got)break;}
+ bool ok=!ferror(f) && lisp_pk_open && lisp_pk_open(lt,text,n)>=0;
+ free(text);
+ if(!ok){pp_lexer_close(lt);return NULL;}
+ return lt;
+}
+PPLexTable *pp_lexer_open(FILE *f) {return native_pk_enabled?pk_open_native(f):pp_lexer_open_c(f);}
+bool pp_lexer_failed(PPLexTable *lt) {return lt && lt->failed;}
+int pp_lexer_set_label(PPLexTable *lt,const char *label) {
+ if(!lt->native)return pp_lexer_set_label_c(lt,label);
+ return pk_read(lt,0,0,label)>0;
+}
+int pp_lexer_count_tokens_of_label(PPLexTable *lt) {
+ if(!lt->native)return pp_lexer_count_tokens_of_label_c(lt);
+ int n=pk_read(lt,1,0,NULL);return n==-2?-1:n;
+}
+int pp_lexer_count_commas_of_label(PPLexTable *lt) {
+ if(!lt->native)return pp_lexer_count_commas_of_label_c(lt);
+ int n=pk_read(lt,2,0,NULL);return n==-2?-1:n;
+}
+const char *pp_lexer_get_next_token_of_label(PPLexTable *lt) {
+ if(!lt->native)return pp_lexer_get_next_token_of_label_c(lt);
+ return pk_read(lt,3,0,NULL)>0?lt->bridge_token:NULL;
+}
+const char **pp_lexer_get_next_group_of_tokens_of_label(PPLexTable *lt,size_t *n) {
+ if(!lt->native)return pp_lexer_get_next_group_of_tokens_of_label_c(lt,n);
+ int count=pk_read(lt,4,0,NULL);*n=count<0?0:(size_t)count;return count<0?NULL:lt->tokens;
+}
+#define PK_API(ret,name,args) link_public_api(ret) name args;ret name args
+PK_API(void,lg_pk_callbacks,(lg_pk_open_fn open,lg_pk_read_fn read,lg_pk_release_fn release,int enabled)) {lisp_pk_open=open;lisp_pk_read=read;lisp_pk_release=release;native_pk_enabled=!!enabled;}
+PK_API(void,lg_pk_message,(const char *message)) {prt_error("%s",message);}
+PK_API(void,lg_pk_token,(PPLexTable *lt,const char *text)) {
+ if(!lt->string_set)lt->string_set=string_set_create();
+ lt->bridge_token=string_set_add(text,lt->string_set);
+}
+PK_API(void,lg_pk_group_begin,(PPLexTable *lt,int n)) {
+ if(n>lt->extents){lt->tokens=realloc(lt->tokens,(size_t)n*sizeof(char *));lt->extents=n;}
+}
+PK_API(void,lg_pk_group_token,(PPLexTable *lt,int i,const char *text)) {
+ lg_pk_token(lt,text);lt->tokens[i]=lt->bridge_token;
+}
+PK_API(int,lg_pk_native,(PPLexTable *lt)) {return lt->native;}
+PK_API(unsigned int,lg_pk_c_nodes,(PPLexTable *lt)) {
+ unsigned int n=0;for(int i=0;i<PP_LEXER_MAX_LABELS;i++)for(pp_label_node *p=lt->nodes_of_label[i];p;p=p->next)n++;
+ return n;
+}
+PK_API(int,lg_pk_labels,(PPLexTable *lt)) {
+ if(lt->native)return pk_read(lt,5,0,NULL);
+ int n=0;while(n<PP_LEXER_MAX_LABELS && lt->labels[n])n++;return n;
+}
+PK_API(const char *,lg_pk_label,(PPLexTable *lt,int i)) {
+ if(!lt->native)return i<0 || i>=lg_pk_labels(lt)?NULL:lt->labels[i];
+ return pk_read(lt,6,i,NULL)>0?lt->bridge_token:NULL;
+}
+PK_API(PPLexTable *,lg_pk_test_open,(const char *path,int native)) {
+ FILE *f=fopen(path,"r");if(!f)return NULL;
+ PPLexTable *lt=native?pk_open_native(f):pp_lexer_open_c(f);fclose(f);return lt;
+}
+PK_API(int,lg_pk_group_size,(PPLexTable *lt)) {size_t n=0;pp_lexer_get_next_group_of_tokens_of_label(lt,&n);return (int)n;}
+PK_API(const char *,lg_pk_group_item,(PPLexTable *lt,int i)) {return lt->tokens[i];}
+#undef PK_API

@@ -17,6 +17,8 @@
 #include "dict-common/dict-affix-impl.h"
 #include "dict-common/dict-api.h"
 #include "dict-common/dict-common.h"
+#include "dict-common/native-dictionary.h"
+#include "native-token-data.h"
 #include "dict-common/dict-defines.h"
 #include "dict-common/dict-internals.h"
 #include "dict-common/dict-locale.h"
@@ -250,24 +252,30 @@ dictionary_six_str(const char * lang,
 	if (!dictionary_setup_defines(dict))
 		goto failure;
 
-	if (!load_regexes(dict, regex_name)) goto failure;
-
-	dict->affix_table = dictionary_six(lang, affix_name, NULL, NULL, NULL, NULL);
-	if (dict->affix_table == NULL)
+	/* linkgram, L-2.17d: the patterns and the affix file, read in Lisp. */
+	int lisp_patterns = lg_ap_read(dict, regex_name, affix_name);
+	if (lisp_patterns == 0) goto failure;
+	if (lisp_patterns < 0)
 	{
-		prt_error("Error: Could not open affix file %s\n", affix_name);
-		goto failure;
-	}
-	if (! afdict_init(dict))
-		goto failure;
+		if (!load_regexes(dict, regex_name)) goto failure;
 
-	if (! anysplit_init(dict->affix_table))
-		goto failure;
+		dict->affix_table = dictionary_six(lang, affix_name, NULL, NULL, NULL, NULL);
+		if (dict->affix_table == NULL)
+		{
+			prt_error("Error: Could not open affix file %s\n", affix_name);
+			goto failure;
+		}
+		if (! afdict_init(dict))
+			goto failure;
+
+		if (! anysplit_init(dict->affix_table))
+			goto failure;
+	}
 
 	dict->base_knowledge  = pp_knowledge_open(pp_name);
 	dict->hpsg_knowledge  = pp_knowledge_open(cons_name);
 
-	condesc_setup(dict);
+	if (!condesc_setup(dict)) goto failure;
 
 	// Special-case hack.
 	if ((0 == strncmp(dict->lang, "any", 3)) ||
@@ -358,6 +366,7 @@ Dictionary dictionary_create_from_file(const char * lang)
 		dictionary = NULL;
 	}
 
+	if (dictionary && (!lg_nd_adopt(dictionary) || !lg_md_adopt(dictionary))) { dictionary_delete(dictionary); dictionary = NULL; }
 	return dictionary;
 }
 

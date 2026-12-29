@@ -25,6 +25,9 @@
 #include "post-process/post-process.h"
 #include "preparation.h"
 #include "prune.h"
+#include "native-disjunct-data.h"
+#include "native-linkage-data.h"
+#include "native-sentence-data.h"
 #include "resources.h"
 #include "tokenize/word-structures.h"  // For Word_struct
 
@@ -44,6 +47,7 @@ void linkage_array_free(Linkage lkgs)
 
 static void find_unused_disjuncts(Sentence sent, extractor_t *pex)
 {
+	if (!lg_kd_parse_views(sent)) return; /* L-2.15a */
 	const size_t disjunct_used_sz =
 		sizeof(bool) * sent->wildcard_word_num_disjuncts;
 	sent->disjunct_used = malloc(disjunct_used_sz);
@@ -69,6 +73,7 @@ static void setup_linkages(Sentence sent, extractor_t* pex,
                           Parse_Options opts)
 {
 	sent->overflowed = build_parse_set(pex, sent, mchxt, ctxt, sent->null_count, opts);
+	if(sent->lisp_fast_match_error || sent->lisp_extraction_error) return;
 	print_time(opts, "Built parse set");
 
 	if (sent->overflowed && (1 < opts->verbosity) && !IS_GENERATION(sent->dict))
@@ -221,7 +226,35 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 			partial_init_linkage(sent, lkg, sent->length);
 			need_init = false;
 		}
-		extract_links(pex, lkg);
+		/* L-2.14t (linkgram): Lisp makes the linkage from the native
+		 * records when it can (src/native-linkage.lisp). */
+		int native = lg_lk_process(sent, pex, lkg, opts);
+		if (native < 0)
+		{
+			sent->lisp_extraction_error = true;
+			free_linkage(lkg);sent->num_linkages_alloced=in;sent->num_valid_linkages=0;return;
+		}
+		if (native == 0)
+		{
+			N_invalid_morphism++;
+			lkg->num_links = 0;
+			lkg->num_words = sent->length;
+			memset(lkg->chosen_disjuncts, 0, sent->length * sizeof(Disjunct *));
+			continue;
+		}
+		if (native == 1)
+		{
+			need_init = true;
+			in++;
+			if (in >= sent->num_linkages_alloced) break;
+			continue;
+		}
+		if (!lg_kd_parse_views(sent)) sent->lisp_extraction_error = true; /* L-2.15a */
+		else extract_links(pex, lkg);
+		if(sent->lisp_extraction_error) {
+			free_linkage(lkg);sent->num_linkages_alloced=in;sent->num_valid_linkages=0;return;
+		}
+
 		compute_link_names(lkg, sent->string_set);
 
 		if (verbosity_level(+D_PL))
@@ -257,6 +290,7 @@ static void process_linkages(Sentence sent, extractor_t* pex,
 		if (IS_GENERATION(sent->dict))
 			compute_generated_words(sent, lkg);
 
+		if(!lg_lk_adopt(lkg)){free_linkage(lkg);sent->num_linkages_alloced=in;sent->num_valid_linkages=0;return;}
 		need_init = true;
 		in++;
 		if (in >= sent->num_linkages_alloced) break;
@@ -290,6 +324,7 @@ static void process_linkages(Sentence sent, extractor_t* pex,
  */
 static int linkage_equiv_p(Linkage lpv, Linkage lnx)
 {
+	lg_lk_views(lpv); lg_lk_views(lnx); /* L-2.15e: C reads the linkages */
 	// Compare link endpoints
 	for (uint32_t li=0; li<lpv->num_links; li++)
 	{
@@ -400,7 +435,7 @@ static int linkage_equiv_p(Linkage lpv, Linkage lnx)
 /**
  * VDAL == Compare by Violations, Disjunct, Link length.
  */
-int VDAL_compare_linkages(Linkage l1, Linkage l2)
+int VDAL_compare_linkages_c(Linkage l1, Linkage l2)
 {
 	Linkage_info * p1 = &l1->lifo;
 	Linkage_info * p2 = &l2->lifo;
@@ -515,7 +550,7 @@ static void deduplicate_linkages(Sentence sent, int linkage_limit)
 	sent->num_linkages_post_processed -= num_dupes;
 }
 
-static void sort_linkages(Sentence sent, Parse_Options opts)
+static void sort_linkages_c(Sentence sent, Parse_Options opts)
 {
 	if (0 == sent->num_linkages_found) return;
 
@@ -527,7 +562,7 @@ static void sort_linkages(Sentence sent, Parse_Options opts)
 		sent->lnkages[i].dupe = false;
 
 	/* Sorting will also mark some of them as being duplicates */
-	qsort((void *)sent->lnkages, sent->num_linkages_alloced,
+	lg_qsort((void *)sent->lnkages, sent->num_linkages_alloced,
 	      sizeof(struct Linkage_s),
 	      (int (*)(const void *, const void *))opts->cost_model.compare_fn);
 
@@ -536,6 +571,55 @@ static void sort_linkages(Sentence sent, Parse_Options opts)
 	print_time(opts, "Sorted all linkages");
 }
 
+/* Lisp supplies the ranking policy; qsort and block moves remain storage. */
+typedef int (*lg_pp_compare_fn)(Linkage,Linkage);
+typedef int (*lg_pp_sort_fn)(Sentence,Parse_Options);
+static lg_pp_compare_fn lisp_pp_compare;
+static lg_pp_sort_fn lisp_pp_sort;
+int VDAL_compare_linkages(Linkage a,Linkage b) {
+ if((!lisp_pp_compare || lg_pp_verifying()) && !(lg_lk_reader(a) && lg_lk_views(b)))return 0; /* L-2.15a, L-2.15e */
+ if(!lisp_pp_compare)return VDAL_compare_linkages_c(a,b);
+ if(a->sent->lisp_post_process_error)return 0;
+ bool before=b->dupe,expected=before;int c=0;
+ if(lg_pp_verifying()) {c=VDAL_compare_linkages_c(a,b);expected=b->dupe;b->dupe=before;}
+ lg_pp_note(8);int r=lisp_pp_compare(a,b);
+ if(lg_pp_verifying() && !a->sent->lisp_post_process_error) {
+  if(((r>0)-(r<0))!=((c>0)-(c<0)) || b->dupe!=expected) {
+   lg_pp_note(5);a->sent->lisp_post_process_error=true;prt_error("Lisp linkage comparison differs from C\n");
+  } else lg_pp_note(9);
+ }
+ return r;
+}
+static void sort_linkages(Sentence s,Parse_Options o) {
+ if(!lg_so_sentence_action(s,2))return;
+ if(!lisp_pp_sort && !lg_lk_reader_all(s))return; /* L-2.15a, L-2.15e */
+ if(!lisp_pp_sort) {lg_pp_note(18);sort_linkages_c(s,o);if(!lg_so_sentence_action(s,2))return;for(size_t i=0;i<s->num_linkages_alloced;i++)lg_lk_action(&s->lnkages[i],3);if(s->num_linkages_alloced)lg_lk_action(&s->lnkages[0],4);return;}
+ lg_pp_note(10);if(lisp_pp_sort(s,o)<0)s->lisp_post_process_error=true;
+}
+link_public_api(void) lg_set_pp_rank(lg_pp_compare_fn,lg_pp_sort_fn);
+void lg_set_pp_rank(lg_pp_compare_fn c,lg_pp_sort_fn s) {lisp_pp_compare=c;lisp_pp_sort=s;}
+link_public_api(void) lg_pp_qsort(Sentence,Parse_Options);
+void lg_pp_qsort(Sentence s,Parse_Options o) {
+ if(lg_pp_verifying() && !lg_lk_reader_all(s))return; /* L-2.15a, L-2.15e */
+ struct Linkage_s *expected=NULL;size_t n=s->num_linkages_alloced;
+ if(lg_pp_verifying()) {expected=malloc(n*sizeof(*expected));memcpy(expected,s->lnkages,n*sizeof(*expected));
+  lg_qsort(expected,n,sizeof(*expected),(int(*)(const void *,const void *))VDAL_compare_linkages_c);}
+ lg_qsort(s->lnkages,n,sizeof(*s->lnkages),(int(*)(const void *,const void *))o->cost_model.compare_fn);
+ if(expected) {
+  bool same=!s->lisp_post_process_error;
+  for(size_t i=0;i<n && same;i++) {Linkage a=&s->lnkages[i],b=&expected[i];
+   same=a->link_array==b->link_array && a->chosen_disjuncts==b->chosen_disjuncts &&
+        a->lifo.index==b->lifo.index && a->dupe==b->dupe && a->num_links==b->num_links && a->num_words==b->num_words;
+  }
+  if(same)lg_pp_note(11);else {lg_pp_note(5);s->lisp_post_process_error=true;prt_error("Lisp linkage ordering differs from C\n");}
+  free(expected);
+ }
+}
+link_public_api(int) lg_pp_dedup_mode(void);
+int lg_pp_dedup_mode(void) {
+ const char *p=test_enabled("linkage-dedup");if(!p)return -1;
+ return p[0]!=':' || !p[1]?1:atoi(p+1);
+}
 static void notify_no_complete_linkages(unsigned int null_count,
                                         unsigned int max_null_count)
 {
@@ -616,12 +700,31 @@ void classic_parse(Sentence sent, Parse_Options opts)
 		}
 	}
 
-	/* Build lists of disjuncts */
-	prepare_to_parse(sent, opts);
-	if (resources_exhausted(opts->resources)) return; /* Nothing to free yet. */
+	/* Build lists of disjuncts.  L-2.14q (linkgram): Lisp builds and packs
+	 * them when it can (src/native-disjuncts.lisp); C then only makes room
+	 * for them, and lg_kd_adopt() has Lisp write them. */
+	Tracon_sharing *ts_pruning;
+	unsigned int native_counts[2] = {0, 0};
+	int native = lg_kd_native_build(sent, opts, native_counts);
+	if (native < 0)
+	{
+		sent->lisp_power_prune_error = true;
+		return; /* Nothing to free yet. */
+	}
+	if (native > 0)
+	{
+		if (resources_exhausted(opts->resources)) return; /* Nothing to free yet. */
+		ts_pruning = pack_sentence_for_pruning_native(sent, native_counts[0], native_counts[1]);
+	}
+	else
+	{
+		prepare_to_parse(sent, opts);
+		if (resources_exhausted(opts->resources)) return; /* Nothing to free yet. */
 
-	Tracon_sharing *ts_pruning = pack_sentence_for_pruning(sent);
-	free_sentence_disjuncts(sent, /*category_too*/false);
+		ts_pruning = pack_sentence_for_pruning(sent);
+		free_sentence_disjuncts(sent, /*category_too*/false);
+	}
+	if(!lg_kd_adopt(sent,ts_pruning)) goto parse_end_cleanup;
 
 	if (one_step_parse)
 	{
@@ -660,9 +763,15 @@ void classic_parse(Sentence sent, Parse_Options opts)
 			more_pruning_possible =
 				one_step_parse && (current_prune_level != MAX_SENTENCE);
 
+			if(sent->lisp_power_prune_error)goto parse_end_cleanup;
 			unsigned int expected_null_count =
 				pp_and_power_prune(sent, ts_pruning, current_prune_level, opts,
 				                   ncu);
+			if (expected_null_count == UINT_MAX) {
+				sent->lisp_power_prune_error = true;
+				goto parse_end_cleanup;
+			}
+			if (lg_power_test_mode()) goto parse_end_cleanup;
 			if (expected_null_count > nl)
 			{
 				if (opts->verbosity >= D_USER_TIMES)
@@ -685,7 +794,29 @@ void classic_parse(Sentence sent, Parse_Options opts)
 		if (NULL != ts_pruning)
 		{
 			free_tracon_sharing(ts_parsing);
-			ts_parsing = pack_sentence_for_parsing(sent);
+			/* L-2.14r (linkgram): Lisp packs them when it can, from its
+			 * pruned records; C then only makes room for them. */
+			/* disjuncts, connectors, and the next tracon id in each
+			 * direction, which sizes the counter's tables */
+			unsigned int parse_counts[4] = {0, 0, 0, 0};
+			int native_parse = lg_kd_native_parse_pack(sent, ts_pruning, parse_counts);
+			if (native_parse < 0)
+			{
+				ts_parsing = NULL; /* freed above */
+				sent->lisp_power_prune_error = true;
+				goto parse_end_cleanup;
+			}
+			/* L-2.14v: C packs from its copies of the pruned records; Lisp
+			 * makes them first when it has not (operation 6). */
+			if (native_parse == 0 && !lg_kd_action(sent, ts_pruning, 6))
+			{
+				ts_parsing = NULL;
+				sent->lisp_power_prune_error = true;
+				goto parse_end_cleanup;
+			}
+			ts_parsing = (native_parse > 0)
+				? pack_sentence_for_parsing_native(sent, parse_counts)
+				: pack_sentence_for_parsing(sent);
 			print_time(opts, "Encoded for parsing");
 
 			if (!more_pruning_possible)
@@ -698,10 +829,13 @@ void classic_parse(Sentence sent, Parse_Options opts)
 					free_saved_memblock(saved_memblock);
 			}
 
-			gword_record_in_connector(sent);
+			/* Lisp gives a block it packed its connectors' origins itself. */
+			if (native_parse == 0) gword_record_in_connector(sent);
+			if(!lg_kd_adopt(sent,ts_parsing))goto parse_end_cleanup;
 
 			free_fast_matcher(sent, mchxt);
 			mchxt = alloc_fast_matcher(sent, ncu);
+			if(sent->lisp_fast_match_error) goto parse_end_cleanup;
 			print_time(opts, "Initialized fast matcher");
 			if (resources_exhausted(opts->resources)) goto parse_end_cleanup;
 		}
@@ -711,7 +845,10 @@ void classic_parse(Sentence sent, Parse_Options opts)
 		free_count_context(ctxt, sent);
 		ctxt = alloc_count_context(sent, ts_parsing);
 
-		sent->num_linkages_found = do_parse(sent, mchxt, ctxt, opts);
+		int counted=do_parse(sent,mchxt,ctxt,opts);
+		if(counted<0) {sent->lisp_count_error=true;goto parse_end_cleanup;}
+		sent->num_linkages_found=counted;
+
 
 		print_time(opts, "Counted parses (%d w/%u null%s)",
 		           sent->num_linkages_found, sent->null_count,
@@ -726,19 +863,26 @@ void classic_parse(Sentence sent, Parse_Options opts)
 			goto parse_end_cleanup;
 		}
 
+		if (lg_count_test_mode()) goto parse_end_cleanup;
+
 		if (sent->num_linkages_found > 0)
 		{
 			extractor_t * pex = extractor_new(sent);
 			setup_linkages(sent, pex, mchxt, ctxt, opts);
+			if(sent->lisp_fast_match_error || sent->lisp_extraction_error) {free_extractor(pex);goto parse_end_cleanup;}
 			process_linkages(sent, pex, opts);
-			if (IS_GENERATION(sent->dict))
+			if(sent->lisp_extraction_error) {free_extractor(pex);goto parse_end_cleanup;}
+			if (IS_GENERATION(sent->dict)) {
 			    find_unused_disjuncts(sent, pex);
+			    if(sent->lisp_extraction_error) {free_extractor(pex);goto parse_end_cleanup;}
+			}
 #ifdef PC_DISPLAY
 			display_parse_choice(pex);
 #endif
 			free_extractor(pex);
 
 			post_process_lkgs(sent, opts);
+			if(sent->lisp_post_process_error)goto parse_end_cleanup;
 			if (resources_exhausted(opts->resources))
 			{
 				sent->num_linkages_found = 0;
@@ -783,3 +927,219 @@ parse_end_cleanup:
 	free_count_context(ctxt, sent);
 	free_fast_matcher(sent, mchxt);
 }
+
+/* L-2.14w (linkgram): the steps of classic_parse(), which
+ * src/parse-loop.lisp runs in Lisp.  Each does one statement or block of
+ * classic_parse(); the order, the null counts, the pruning levels and the
+ * cleanup are decided in Lisp.  classic_parse() stays as the oracle. */
+#define CP_API(ret,name,args) link_public_api(ret) name args; ret name args
+CP_API(long,lg_cp_get,(Sentence s,Parse_Options o,int f)) {
+ switch(f){
+ case 0:return s->length; case 1:return o->min_null_count; case 2:return o->max_null_count;
+ case 3:return o->islands_ok; case 4:return s->min_len_multi_pruning;
+ case 5:return s->lisp_power_prune_error; case 6:return s->lisp_fast_match_error;
+ case 7:return s->lisp_extraction_error; case 8:return s->lisp_post_process_error;
+ case 9:return s->num_linkages_found; case 10:return s->num_valid_linkages;
+ case 11:return s->num_linkages_post_processed; case 12:return s->num_linkages_alloced;
+ case 13:return IS_GENERATION(s->dict); case 14:return resources_exhausted(o->resources);
+ case 15:return lg_power_test_mode(); case 16:return lg_count_test_mode();
+ case 17:return o->verbosity; case 18:return (long)o->linkage_limit;
+ case 19:return s->overflowed; default:abort();}
+}
+CP_API(void,lg_cp_set,(Sentence s,int f,long v)) {
+ switch(f){
+ case 0:s->null_count=v;break; case 1:s->num_linkages_found=v;break; case 2:s->overflowed=v;break;
+ case 3:s->num_valid_linkages=v;break; case 4:s->num_linkages_post_processed=v;break;
+ case 5:s->lisp_power_prune_error=v;break; case 6:s->lisp_count_error=v;break;
+ case 7:s->num_linkages_alloced=v;break; case 8:s->lisp_extraction_error=v;break; default:abort();}
+}
+/* Build lists of disjuncts: 0, or -1 when classic_parse() returns at once. */
+CP_API(Tracon_sharing *,lg_cp_build,(Sentence sent,Parse_Options opts,int *status)) {
+ Tracon_sharing *ts_pruning;
+ unsigned int native_counts[2] = {0, 0};
+ *status = 0;
+ int native = lg_kd_native_build(sent, opts, native_counts);
+ if (native < 0) {sent->lisp_power_prune_error = true; *status = -1; return NULL;}
+ if (native > 0) {
+  if (resources_exhausted(opts->resources)) {*status = -1; return NULL;}
+  ts_pruning = pack_sentence_for_pruning_native(sent, native_counts[0], native_counts[1]);
+ } else {
+  prepare_to_parse(sent, opts);
+  if (resources_exhausted(opts->resources)) {*status = -1; return NULL;}
+  ts_pruning = pack_sentence_for_pruning(sent);
+  free_sentence_disjuncts(sent, /*category_too*/false);
+ }
+ return ts_pruning;
+}
+CP_API(int,lg_cp_adopt,(Sentence s,Tracon_sharing *t)) {return lg_kd_adopt(s,t);}
+CP_API(int,lg_cp_has_tracons,(Tracon_sharing *t)) {return NULL != t->tracon_list;}
+CP_API(void *,lg_cp_save,(Sentence s,Tracon_sharing *t)) {return save_disjuncts(s,t);}
+CP_API(void,lg_cp_restore,(Sentence s,void *saved,Tracon_sharing *t)) {restore_disjuncts(s,saved,t);}
+CP_API(void,lg_cp_print_time,(Parse_Options o,const char *text)) {print_time(o,"%s",text);}
+CP_API(unsigned int **,lg_cp_ncu_new,(size_t n)) {
+ unsigned int **ncu=malloc(2*sizeof(*ncu));ncu[0]=malloc((n?n:1)*sizeof(**ncu));ncu[1]=malloc((n?n:1)*sizeof(**ncu));return ncu;
+}
+CP_API(void,lg_cp_ncu_free,(unsigned int **ncu)) {if(ncu){free(ncu[0]);free(ncu[1]);free(ncu);}}
+CP_API(long,lg_cp_prune,(Sentence s,Tracon_sharing *t,int level,Parse_Options o,unsigned int **ncu)) {
+ unsigned int r=pp_and_power_prune(s,t,level,o,ncu);return r==UINT_MAX?-1:(long)r;
+}
+CP_API(void,lg_cp_skip_message,(Parse_Options o,unsigned int nl,unsigned int expected)) {
+ if (o->verbosity >= D_USER_TIMES) {
+  prt_error("#### Skip parsing (w/%u ", nl);
+  if (expected-1 > nl) prt_error("to %u nulls)\n", expected-1);
+  else prt_error("null%s)\n", (nl != 1) ? "s" : "");
+ }
+}
+CP_API(void,lg_cp_notify,(unsigned int nl,unsigned int max)) {notify_no_complete_linkages(nl,max);}
+/* Pack for parsing: Lisp when it can, else C from its copies (operation 6
+ * first).  *NATIVE: what lg_kd_native_parse_pack() said; NULL on error. */
+CP_API(Tracon_sharing *,lg_cp_pack_parse,(Sentence s,Tracon_sharing *ts_pruning,Parse_Options o,int *native)) {
+ unsigned int parse_counts[4] = {0, 0, 0, 0};
+ int native_parse = lg_kd_native_parse_pack(s, ts_pruning, parse_counts);
+ *native = native_parse;
+ if (native_parse < 0) return NULL;
+ if (native_parse == 0 && !lg_kd_action(s, ts_pruning, 6)) {*native = -1; return NULL;}
+ Tracon_sharing *t = (native_parse > 0)
+  ? pack_sentence_for_parsing_native(s, parse_counts)
+  : pack_sentence_for_parsing(s);
+ print_time(o, "Encoded for parsing");
+ return t;
+}
+CP_API(void,lg_cp_free_tracon_sharing,(Tracon_sharing *t)) {free_tracon_sharing(t);}
+CP_API(void,lg_cp_free_pruning,(Tracon_sharing *t)) {free_tracon_memblock(t);}
+CP_API(void,lg_cp_free_saved,(void *saved)) {free_saved_memblock(saved);}
+CP_API(void,lg_cp_gword_record,(Sentence s)) {gword_record_in_connector(s);}
+CP_API(fast_matcher_t *,lg_cp_matcher,(Sentence s,fast_matcher_t *old,unsigned int **ncu)) {
+ free_fast_matcher(s,old);return alloc_fast_matcher(s,ncu);
+}
+CP_API(count_context_t *,lg_cp_count_context,(Sentence s,count_context_t *old,Tracon_sharing *t)) {
+ free_count_context(old,s);return alloc_count_context(s,t);
+}
+CP_API(int,lg_cp_do_parse,(Sentence s,fast_matcher_t *m,count_context_t *c,Parse_Options o)) {return do_parse(s,m,c,o);}
+CP_API(void,lg_cp_free_linkages,(Sentence s)) {free_linkages(s);}
+/* The linkages of a count: 0, or -1 when classic_parse() goes to cleanup. */
+CP_API(int,lg_cp_linkages,(Sentence sent,fast_matcher_t *mchxt,count_context_t *ctxt,Parse_Options opts)) {
+ extractor_t * pex = extractor_new(sent);
+ setup_linkages(sent, pex, mchxt, ctxt, opts);
+ if(sent->lisp_fast_match_error || sent->lisp_extraction_error) {free_extractor(pex);return -1;}
+ process_linkages(sent, pex, opts);
+ if(sent->lisp_extraction_error) {free_extractor(pex);return -1;}
+ if (IS_GENERATION(sent->dict)) {
+  find_unused_disjuncts(sent, pex);
+  if(sent->lisp_extraction_error) {free_extractor(pex);return -1;}
+ }
+ free_extractor(pex);
+ return 0;
+}
+CP_API(void,lg_cp_post_process,(Sentence s,Parse_Options o)) {post_process_lkgs(s,o);}
+CP_API(void,lg_cp_info_message,(Sentence sent,Parse_Options opts)) {
+ if (verbosity >= D_USER_INFO)
+ {
+  if ((sent->num_linkages_post_processed > 0) &&
+      (sent->num_linkages_post_processed == sent->num_linkages_alloced) &&
+      ((int)opts->linkage_limit < sent->num_linkages_found) &&
+      !IS_GENERATION(sent->dict))
+   prt_error("Info: All examined linkages (%zu) had P.P. violations.\n"
+             "Consider increasing the linkage limit.\n"
+             "At the command line, use !limit\n",
+             sent->num_linkages_post_processed);
+ }
+}
+CP_API(void,lg_cp_unused,(Sentence s)) {find_unused_disjuncts(s,NULL);}
+CP_API(void,lg_cp_sort,(Sentence s,Parse_Options o)) {sort_linkages(s,o);}
+/* parse_end_cleanup: */
+CP_API(void,lg_cp_cleanup,(Sentence sent,Tracon_sharing *ts_pruning,void *saved_memblock,Tracon_sharing *ts_parsing,count_context_t *ctxt,fast_matcher_t *mchxt)) {
+ if (NULL != ts_pruning)
+ {
+  free_categories(sent);
+  free_tracon_memblock(ts_pruning);
+  free_saved_memblock(saved_memblock);
+ }
+ free_tracon_sharing(ts_parsing);
+ free_count_context(ctxt, sent);
+ free_fast_matcher(sent, mchxt);
+}
+
+/* L-2.14z (linkgram): the steps of setup_linkages() and process_linkages(),
+ * whose loop src/parse-loop.lisp runs (lisp-linkages): what is left in C
+ * makes and frees C's linkage structures, and makes a linkage from C's
+ * copies when Lisp cannot (lg_cp_c_linkage). */
+CP_API(extractor_t *,lg_cp_extractor_new,(Sentence s)) {return extractor_new(s);}
+CP_API(void,lg_cp_free_extractor,(extractor_t *p)) {free_extractor(p);}
+CP_API(int,lg_cp_build_parse_set,(extractor_t *pex,Sentence s,fast_matcher_t *m,count_context_t *c,Parse_Options o)) {
+ return build_parse_set(pex, s, m, c, s->null_count, o);
+}
+CP_API(void,lg_cp_overflow_warning,(Sentence sent,Parse_Options opts)) {
+ err_ctxt ec = { sent };
+ err_msgc(&ec, lg_Warn, "Count overflow.\n"
+  "Considering a random subset of %zu of an unknown and large number of linkages\n",
+  opts->linkage_limit);
+}
+/* setup_linkages() without linkages. */
+CP_API(void,lg_cp_no_linkages,(Sentence sent)) {
+ sent->num_linkages_alloced = 0;
+ sent->num_linkages_post_processed = 0;
+ sent->num_valid_linkages = 0;
+ sent->lnkages = NULL;
+}
+/* setup_linkages(): the array of N linkages. */
+CP_API(void,lg_cp_linkage_array,(Sentence sent,int n)) {
+ sent->num_linkages_alloced = n;
+ if (sent->lnkages) free_linkages(sent);
+ sent->lnkages = linkage_array_new(sent->num_linkages_alloced);
+}
+CP_API(Linkage,lg_cp_linkage,(Sentence s,size_t i)) {return &s->lnkages[i];}
+CP_API(void,lg_cp_set_index,(Linkage l,int index)) {l->lifo.index = index;}
+CP_API(void,lg_cp_init_linkage,(Sentence s,Linkage l)) {partial_init_linkage(s, l, s->length);}
+CP_API(void,lg_cp_free_linkage,(Linkage l)) {free_linkage(l);}
+/* A linkage the morphology check rejected, ready for the next try. */
+CP_API(void,lg_cp_clear_linkage,(Sentence sent,Linkage lkg)) {
+ lkg->num_links = 0;
+ lkg->num_words = sent->length;
+ memset(lkg->chosen_disjuncts, 0, sent->length * sizeof(Disjunct *));
+}
+/* One linkage made by C from its copies (process_linkages() after
+ * lg_lk_process()): 1 kept, 0 rejected (cleared), -1 an error. */
+CP_API(int,lg_cp_c_linkage,(Sentence sent,extractor_t *pex,Linkage lkg,Parse_Options opts)) {
+ bool need_sane_morphism = !IS_GENERATION(sent->dict) || optional_word_exists(sent);
+ if (!lg_kd_parse_views(sent)) {sent->lisp_extraction_error = true; return -1;} /* L-2.15a */
+ extract_links(pex, lkg);
+ if (sent->lisp_extraction_error) return -1;
+ compute_link_names(lkg, sent->string_set);
+ if (verbosity_level(+D_PL))
+ {
+  err_msg(lg_Debug, "chosen_disjuncts before:\n\\");
+  print_chosen_disjuncts_words(lkg, /*prt_opt*/true);
+ }
+ if (need_sane_morphism)
+ {
+  if (sane_linkage_morphism(sent, lkg, opts))
+  {
+   remove_empty_words(lkg);
+   if (verbosity_level(+D_PL))
+   {
+    err_msg(lg_Debug, "chosen_disjuncts after:\n\\");
+    print_chosen_disjuncts_words(lkg, /*prt_opt*/false);
+   }
+  }
+  else
+  {
+   lkg->num_links = 0;
+   lkg->num_words = sent->length;
+   memset(lkg->chosen_disjuncts, 0, sent->length * sizeof(Disjunct *));
+   return 0;
+  }
+ }
+ if (IS_GENERATION(sent->dict))
+  compute_generated_words(sent, lkg);
+ if (!lg_lk_adopt(lkg)) return -1;
+ return 1;
+}
+CP_API(void,lg_cp_morphism_message,(size_t invalid,int tries)) {
+ if (verbosity >= D_USER_INFO)
+ {
+  lgdebug(0, "Info: sane_morphism(): %zu of %d linkages had "
+          "invalid morphology construction\n", invalid, tries);
+ }
+}
+CP_API(void,lg_cp_unused_extracted,(Sentence s,extractor_t *pex)) {find_unused_disjuncts(s,pex);}

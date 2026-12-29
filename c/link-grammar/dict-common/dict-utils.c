@@ -20,6 +20,7 @@
 #include "string-set.h"
 #include "dict-defines.h" // for SUBSCRIPT_MARK
 #include "dict-utils.h"
+#include "native-token-data.h"
 
 
 /** Replace the right-most dot with SUBSCRIPT_MARK */
@@ -72,7 +73,7 @@ static Exp *create_external_exp(const Exp *e, Exp **exp_mem, Parse_Options opts)
 	if (opts != NULL)
 	{
 		if ((e->type != CONNECTOR_type) && (Exptag_dialect == e->tag_type))
-			new_e->cost += opts->dialect.cost_table[new_e->tag_id];
+			new_e->cost += lg_md_cost(opts, new_e->tag_id);
 	}
 
 	if (CONNECTOR_type == e->type) return new_e;
@@ -166,7 +167,7 @@ Exp *copy_Exp(Exp *e, Pool_desc *Exp_pool, Parse_Options opts)
 	*new_e = *e;
 	if (opts) {
 		if ((e->type != CONNECTOR_type) && (Exptag_dialect == e->tag_type))
-			new_e->cost += opts->dialect.cost_table[new_e->tag_id];
+			new_e->cost += lg_md_cost(opts, new_e->tag_id);
 	}
 
 #if 0 /* Not used - left here for documentation. */

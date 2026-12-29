@@ -73,12 +73,13 @@ Link Grammar's error handler already."))
 (declaim (inline null-sap-p))
 (defun null-sap-p (sap) (zerop (sb-sys:sap-int sap)))
 
-(defparameter +null+ (sb-sys:int-sap 0))
 
 ;;; The cursor: read-dict.c's FileCursor
 
 (defstruct (cursor (:constructor make-cursor (dict text)))
   (dict +null+ :type sb-sys:system-area-pointer)
+  ;; L-2.17a: the DR-BUILDER that takes the records, or NIL for C's nodes
+  (builder nil :type (or null dr-builder))
   (text "" :type simple-string)
   (pin 0 :type fixnum)                 ; the next character to read
   (line 1 :type fixnum)                ; dict->line_number
@@ -258,7 +259,29 @@ QUOTE-MODE; newlines counted."
                (incf i))
       t)))
 
-(declaim (ftype (function (cursor) sb-sys:system-area-pointer) make-connector))
+;;; What the reader makes: Lisp records (L-2.17a, src/dictionary-records.lisp), or C's nodes through lg_dict_*().  A node or a list of
+;;; words is a record or a list there, a C pointer here.
+
+(declaim (ftype (function (cursor simple-string) (values t fixnum)) read-word-reference))
+(defun read-word-reference (c token)
+  "The expression of the word TOKEN, and 0; or 1 when it is not defined, 2
+when it is defined twice."
+  (if (cursor-builder c)
+      (dr-word-reference (cursor-builder c) token)
+      (sb-alien:with-alien ((status sb-alien:int 0))
+        (let ((e (%dict-word-ref (cursor-dict c) token (sb-alien:addr status)))) (values e status)))))
+
+(declaim (ftype (function (cursor t simple-string) (values t fixnum)) read-dialect-tag))
+(defun read-dialect-tag (c e token)
+  "E tagged with the dialect name TOKEN; NIL and the bad character's code
+when it is no name."
+  (if (cursor-builder c)
+      (dr-dialect (cursor-builder c) e token)
+      (sb-alien:with-alien ((bad sb-alien:char 0))
+        (let ((tagged (%dict-dialect (cursor-dict c) e token (sb-alien:addr bad))))
+          (if (null-sap-p tagged) (values nil (logand bad 255)) (values tagged 0))))))
+
+(declaim (ftype (function (cursor) t) make-connector))
 (defun make-connector (c)
   "make_connector(): a node for the token, a connector or a word defined
 before; then the next token."
@@ -267,13 +290,14 @@ before; then the next token."
          (dict (cursor-dict c))
          (n (cond ((not (find last "+-$"))
                    ;; a word: a macro, or any word defined before
-                   (sb-alien:with-alien ((status sb-alien:int 0))
-                     (let ((e (%dict-word-ref dict token (sb-alien:addr status))))
+                   (multiple-value-bind (e status) (read-word-reference c token)
+                     (progn
                        (case status
                          (0 e)
                          (1 (fail (dict-error c (format nil "Perhaps missing + or - in a connector.~%Or perhaps you forgot the subscript on a word.~%Or perhaps the word is used before it is defined:") token)))
                          (t (fail (dict-error c "Referencing a duplicate word:" token)))))))
                   ((not (check-connector c token)) (signal-dict-error))
+                  ((cursor-builder c) (dr-connector (cursor-builder c) token))
                   (t (%dict-connector dict token)))))
     (advance c)
     n))
@@ -292,11 +316,11 @@ before; then the next token."
   (unless (is-equal c ch) (fail (dict-error c what)))
   (advance c))
 
-(declaim (ftype (function (cursor) sb-sys:system-area-pointer) make-expression))
+(declaim (ftype (function (cursor) t) make-expression))
 (defun make-expression (c)
   "make_expression(): the expression that starts at the current token; at
 the end the token is the first one after it."
-  (let ((dict (cursor-dict c))
+  (let ((dict (cursor-dict c)) (records (cursor-builder c))
         (head nil) (tail nil) (sym-and nil))
     (loop
       (let ((nl
@@ -308,7 +332,7 @@ the end the token is the first one after it."
                  (advance c)
                  (let ((e (make-expression c)))
                    (expect c #\} "Expecting a \"}\".")
-                   (%dict-optional dict e)))
+                   (if records (dr-optional e) (%dict-optional dict e))))
                 ((is-equal c #\[)
                  (advance c)
                  (let ((e (make-expression c)))
@@ -317,37 +341,40 @@ the end the token is the first one after it."
                    ;; else the cost is 1
                    (let ((token (cursor-token c)))
                      (cond ((number-token-p token)
-                            (when (zerop (%dict-add-cost e token))
+                            (unless (if records (dr-add-cost e token) (/= 0 (%dict-add-cost e token)))
                               (dict-warning c (format nil "Invalid cost (using 1.0)~%")))
                             (advance c)
                             e)
                            ((and (string/= token "or") (string/= token "and")
                                  (plusp (length token)) (< (char-code (char token 0)) 128)
                                  (alpha-char-p (char token 0)))
-                            (sb-alien:with-alien ((bad sb-alien:char 0))
-                              (let ((tagged (%dict-dialect dict e token (sb-alien:addr bad))))
-                                (when (null-sap-p tagged)
-                                  (fail (dict-error c "Invalid character in dialect tag name:"
-                                                    (string (code-char (logand bad 255))))))
-                                (advance c)
-                                tagged)))
-                           (t (%dict-add-one e) e)))))
+                            (multiple-value-bind (tagged bad) (read-dialect-tag c e token)
+                              (when (null tagged)
+                                (fail (dict-error c "Invalid character in dialect tag name:"
+                                                  (string (code-char bad)))))
+                              (advance c)
+                              tagged))
+                           (t (if records (dr-add-cost e "1") (%dict-add-one e)) e)))))
                 ((not (cursor-special c)) (make-connector c))
-                ((or (is-equal c #\)) (is-equal c #\])) (%dict-zeroary dict))   ; "()" or "[]"
+                ((or (is-equal c #\)) (is-equal c #\])) 
+                 (if records (dr-zeroary) (%dict-zeroary dict))) ; "()" or "[]"
                 (t (fail (dict-error c "Connector, \"(\", \"[\", or \"{\" expected."))))))
-        (cond (sym-and (%dict-sym-and dict tail nl) (setf sym-and nil))
-              (tail (%dict-chain tail nl) (setf tail nl)))
+        (cond (sym-and (if records (dr-symmetric-and tail nl) (%dict-sym-and dict tail nl))
+                       (setf sym-and nil))
+              (tail (if records (setf (nd-expression-next tail) nl) (%dict-chain tail nl))
+                    (setf tail nl)))
         ;; the operator
         (let* ((token (cursor-token c))
                (op (cond ((or (is-equal c #\&) (string= token "and")) +and-type+)
                          ((or (is-equal c #\|) (string= token "or")) +or-type+)
                          ((or (is-equal c #\^) (string= token "sym")) (setf sym-and t) +and-type+)
                          (t (return (or head nl))))))
-          (cond ((null head) (setf head (%dict-join dict nl op)))
-                ((/= op (%dict-exp-type head))
+          (cond ((null head) (setf head (if records (dr-join nl nil op) (%dict-join dict nl op))))
+                ((/= op (if records (nd-expression-type head) (%dict-exp-type head)))
                  (fail (dict-error c "\"and\" and \"or\" at the same level in an expression."))))
           (advance c)
-          (unless tail (setf tail (%dict-first-operand head))))))))
+          (unless tail
+            (setf tail (if records (nd-expression-first head) (%dict-first-operand head)))))))))
 
 ;;; Entries
 
@@ -371,7 +398,7 @@ the end the token is the first one after it."
   "read_entry(): one entry, its words (or #define, #include) to its
 semicolon; NIL after an error."
   (incf *entries-read*)
-  (let ((dict (cursor-dict c)) (dn +null+))
+  (let* ((dict (cursor-dict c)) (records (cursor-builder c)) (dn (if records '() +null+)))
     (handler-case
         (progn
           (loop until (is-equal c #\:)
@@ -383,8 +410,10 @@ semicolon; NIL after an error."
                              (or (= (length token) 1) (char/= (char token 1) #\.))
                              (minusp (affix-regex-group token)))
                         (%dict-set-line dict (cursor-line c))
-                        (let ((new (%dict-word-file dict dn token)))
-                          (when (null-sap-p new)
+                        (multiple-value-bind (new found)
+                            (if records (dr-word-file dn token)
+                                (let ((new (%dict-word-file dict dn token))) (values new (not (null-sap-p new)))))
+                          (unless found
                             (fail (%dict-message (format nil "Error: Cannot open word file \"~A\".~%" token))))
                           (setf dn new)))
                        ((string= token "#include")
@@ -401,34 +430,41 @@ semicolon; NIL after an error."
                           (advance c)
                           (%dict-set-line dict (cursor-line c))
                           (%dict-define dict name (cursor-token c))
+                          (when records
+                            (dr-note-define records name (cursor-token c)))
                           (advance c)
                           (unless (is-equal c #\;)
                             (fail (dict-error c "Expecting \";\" at the end of #define.")))))
-                       (t (setf dn (%dict-word dict dn token)))))
+                       (t (setf dn (if records (dr-word dn token) (%dict-word dict dn token))))))
                    (advance c))
           (advance c)                  ; the colon
           (let ((n (make-expression c)))
             (unless (is-equal c #\;) (fail (dict-error c "Expecting \";\" at the end of an entry.")))
-            (when (null-sap-p dn) (fail (dict-error c "Expecting a token before \":\".")))
-            (%dict-set-line dict (cursor-line c))
-            (%dict-insert dict dn n)
-            ;; the words are the dictionary's now
-            (setf dn +null+)
+            (when (if records (null dn) (null-sap-p dn)) (fail (dict-error c "Expecting a token before \":\".")))
+            (cond (records (dr-insert records dn n (cursor-line c)))
+                  (t (%dict-set-line dict (cursor-line c))
+                     (%dict-insert dict dn n)
+                     ;; the words are the dictionary's now
+                     (setf dn +null+)))
             (link-advance c)))
       (dict-failure ()
-        (unless (null-sap-p dn) (%dict-free-words dn))
+        (unless (or records (null-sap-p dn)) (%dict-free-words dn))
         nil))))
 
 (declaim (ftype (function (sb-sys:system-area-pointer simple-string) boolean) read-dictionary-text))
 (defun read-dictionary-text (dict text)
   "fread_dict(): every entry of TEXT, a dictionary file."
   (incf *files-read*)
-  (let ((c (make-cursor dict text)))
+  ;; an included file (C calls back for it) goes into its includer's records
+  (let* ((included *dr-builder*) (*dr-builder* (or included (dr-begin dict))) (c (make-cursor dict text)))
+    (setf (cursor-builder c) *dr-builder*)
     (and (link-advance c)
          (loop while (not (nul-p (previous-char c)))
                do (unless (read-entry c) (return nil))
                finally (%dict-set-line dict (cursor-line c))
-                       (%dict-finish dict)
+                       (cond (included (dr-balance included))
+                             (*dr-builder* (dr-finish *dr-builder*))
+                             (t (%dict-finish dict)))
                        (return t)))))
 
 (sb-alien::define-alien-callable lg-read-dictionary sb-alien:int

@@ -7,7 +7,10 @@
 # 3): its leaves are WORD:N_TAG too, without the marks of a guess; and one
 # with parentheses, which the tree writes { }: its leaves are ( and ).
 set -e
-out=$(printf 'These tools help me write.\n\nSequencing destroys the cell, making this comparison impossible.\nThe cat is on the mat.\n' | build/linkgram-rasp | tr -d '\r')
+# not with the rules the user added (tests/added-rules.sh has its own)
+LINKGRAM_RULES=/nonexistent/added-rules.lisp
+export LINKGRAM_RULES
+out=$(printf 'These tools help me write.\n\nThey destroys the cell, making this comparison impossible.\nThe cat is on the mat.\n' | build/linkgram-rasp | tr -d '\r')
 n=$(printf '%s\n' "$out" | grep -c ' ; ()$')
 trees=$(printf '%s\n' "$out" | grep -c '^tree-rasp: 1$')
 grs=$(printf '%s\n' "$out" | grep -c '^gr-list: 1$')

@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "api-structures.h"
+#include "native-disjunct-data.h"
 #include "connectors.h"
 #include "disjunct-utils.h"
 #include "linkage.h"
@@ -45,6 +46,7 @@ static void assert_same_disjunct(Linkage, WordIdx, const char *);
  */
 void lg_compute_disjunct_strings(Linkage lkg)
 {
+	if (!lg_lk_reader(lkg)) return; /* L-2.15a, L-2.15e */
 	char djstr[MAX_LINK_NAME_LENGTH*20]; /* no word will have more than 20 links */
 	size_t nwords = lkg->num_words;
 

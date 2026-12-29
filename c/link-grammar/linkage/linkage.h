@@ -68,10 +68,22 @@ struct Linkage_s
 	bool            is_sent_long; /* num_words >= twopass_length */
 
 	bool            dupe;         /* Duplicate marker */
+	uint64_t        native_linkage_id; /* Lisp record identity across moves. */
+	bool            lisp_views_pending; /* L-2.15e: no C copies of the record yet */
+	uint64_t        lisp_pp_names_id; /* Stable ownership across linkage moves. */
 	PP_domains *    pp_domains;   /* PP domain info, one for each link */
 
 	Sentence        sent;         /* Used for common linkage data */
 };
+
+/* L-2.15e: a linkage made in Lisp keeps its links, words and paths in its
+ * Lisp record; C gets copies of them when it reads them.  lg_lk_views()
+ * makes them (true when there, false on failure); lg_lk_reader() also makes
+ * the copies of the sentence's parsing block (lg_kd_parse_views()), and
+ * lg_lk_reader_all() does both for every linkage of the sentence. */
+bool lg_lk_views(Linkage);
+bool lg_lk_reader(Linkage);
+bool lg_lk_reader_all(Sentence);
 
 struct Link_s
 {

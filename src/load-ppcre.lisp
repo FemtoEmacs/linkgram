@@ -34,20 +34,24 @@
   "Compile (when needed) and load CL-PPCRE.  Returns the number of style warnings."
   (let ((style-warnings 0))
     (declare (type fixnum style-warnings))
-    (dolist (name *files*)
-      (multiple-value-bind (source fasl) (source-and-fasl name)
-        (when (or (not (probe-file fasl)) (< (file-write-date fasl) (file-write-date source)))
-          (ensure-directories-exist fasl)
-          ;; compile-file's third value is true after an error or a WARNING
-          ;; (not a style warning)
-          (multiple-value-bind (output warnings-p failure-p)
-              (handler-bind ((style-warning (lambda (c) (declare (ignore c)) (incf style-warnings))))
-                (compile-file source :output-file fasl))
-            (declare (ignore output warnings-p))
-            (when failure-p
-              (when (probe-file fasl) (delete-file fasl))
-              (error "cl-ppcre: compiling ~A gave a warning or an error" source))))
-        (load fasl)))
+    ;; one compilation unit: convert.lisp calls PARSE-TREE-SYNONYM, which
+    ;; api.lisp defines later; inside one unit SBCL checks for undefined
+    ;; functions once, at the end, when everything is defined
+    (with-compilation-unit ()
+      (dolist (name *files*)
+        (multiple-value-bind (source fasl) (source-and-fasl name)
+          (when (or (not (probe-file fasl)) (< (file-write-date fasl) (file-write-date source)))
+            (ensure-directories-exist fasl)
+            ;; compile-file's third value is true after an error or a WARNING
+            ;; (not a style warning)
+            (multiple-value-bind (output warnings-p failure-p)
+                (handler-bind ((style-warning (lambda (c) (declare (ignore c)) (incf style-warnings))))
+                  (compile-file source :output-file fasl))
+              (declare (ignore output warnings-p))
+              (when failure-p
+                (when (probe-file fasl) (delete-file fasl))
+                (error "cl-ppcre: compiling ~A gave a warning or an error" source))))
+          (load fasl))))
     style-warnings))
 
 (load-ppcre)

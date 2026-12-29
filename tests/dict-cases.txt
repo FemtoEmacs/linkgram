@@ -110,3 +110,155 @@ lgok: A+;
 === error-entry-without-semicolon
 lgerr1: A+
 lgerr2: B+;
+
+=== duplicate-words
+dupwordone: A+;
+dupwordone: B+;
+dupwordone dupwordtwo: C+ & D-;
+dupwordtwo: {A+};
+
+=== duplicate-words-define-too-late
+#define allow-duplicate-words True;
+dupwordone: A+;
+dupwordone: B+;
+dupwordone dupwordtwo dupwordone: C+ & D-;
+
+=== idioms
+newidiom_of_the_zzyx.n: A+;
+newidiom_of_zzyx newidiom_zzyx: B- or C+;
+zzyx_newidiom zzyx_newidiom: @A+ & B-;
+_zzyx zz\_yx zzyx__yx zzyx_yx_ a.b_c.d a_b.c_d: D+;
+
+=== length-limits
+LENGTH-LIMIT-3: XXA+ & YYB*c-;
+LENGTH-LIMIT-7.x: XX*+ or hZZ-;
+LENGTH-LIMIT-999: A+;
+LENGTH-LIMIT-5x LENGTH-LIMIT- LENGTH-LIMIT--1 LENGTH-LIMIT-+4: B+;
+zzword: XXA+ or XXBq- or YYBac+ or hZZa- or ZZb+ or XXA*c+;
+
+=== more-costs
+zzcosta: [A+]0 or [B+]00.10 or [C+]. or [D+]0. or [E+].0;
+zzcostb: [A+]99.99999 or [B+]100 or [C+]1.2.3 or [D+]-0.05 or [E+]+3;
+
+=== word-file-forms
+/en/words/zz-a.txt zzplain: A+;
+--- words/zz-a.txt
+  zzone zztwo.n
+zzthree.3 zzfour. zz.five.v café.n zzone
+
+=== error-word-too-long
+/en/words/zz-b.txt: A+;
+--- words/zz-b.txt
+zzshort xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx zzafter
+
+=== error-include-inside
+zzbefore: A+;
+#include /en/zz-inc.dict
+zzafter: zzinc;
+--- zz-inc.dict
+zzinc: B+;
+zzinc: C+;
+zzbad: A;
+=== patterns-forms
+--- 4.0.regex
+% every form of the file (L-2.17d)
+  <NUMBERS> :  /^[0-9]+$/   <NUMBERS>:!/^7\/8$/
+CAPITALIZED-WORDS
+:
+ ! 
+ /^[À-Öa-c]+[α-ο]x\/y\\z/
+% a range C does not write out leaves the rest of its buffer as it was
+R1: /^[à-ã][À-ω]end-of-it/
+R2: /^[à-é][b-é]x/
+R3: /[a-z][é-][à-\w]/
+R4: /[\é-í]/
+NO-EXPAND: //
+R5: /^[à-é]$/
+=== error-patterns-no-colon
+--- 4.0.regex
+GOOD: /a/
+
+% a comment
+
+NAME /x/
+=== error-patterns-no-slash
+--- 4.0.regex
+NAME: x/
+=== error-patterns-no-end
+--- 4.0.regex
+NAME: /x\/
+=== error-patterns-long-name
+--- 4.0.regex
+A2345678901234567890123456789012345678901234567890: /x/
+=== patterns-longest-name
+--- 4.0.regex
+A234567890123456789012345678901234567890123456789: /x/
+=== error-patterns-bad
+--- 4.0.regex
+GOOD-BUT-UNKNOWN: /a/
+BAD: /(a/
+=== affix-forms
+lg=.pre =lgsuf =lgsuf.n lgb=: A+;
+--- 4.0.affix
+#define affix-define "x y";
+% units, idioms, subscripts, longest first
+a_b.c lgunit lgu m.u m.v zz: UNITS+;
+/en/words/units.6: UNITS+;
+zz "'s" ")" : RPUNC+;
+"(" "((" lgnotaword.x: LPUNC+;
+"/[^0-9]([,:])/.\1" ")" "/([,:])[^0-9]/.\1" "/xy/.\0": MPUNC+;
+"=": INFIXMARK+;
+b.=: STEMSUBSCR+;
+"((ab)|c)": SANEMORPHISM+;
+"«": QUOTES+; "»" "„": QUOTES+; "*": BULLETS+;
+one two: A+ & B+;
+three four: NOCLASS+;
+=== affix-pre-suf
+--- 4.0.affix
+"=": INFIXMARK+;
+s: SUF+;
+=== affix-two-marks
+--- 4.0.affix
+"=" "+": INFIXMARK+;
+s: SUF+;
+=== affix-wide-mark
+--- 4.0.affix
+"é": INFIXMARK+;
+=== error-affix-bad-pattern
+--- 4.0.affix
+")" "/(a/.\1": RPUNC+;
+=== error-affix-bad-group
+--- 4.0.affix
+")" "/(a)/.\7": RPUNC+;
+=== error-affix-bad-morphemes
+--- 4.0.affix
+"(a": SANEMORPHISM+;
+=== affix-include
+--- 4.0.affix
+")": RPUNC+;
+#include en/lgmore.affix
+"(": LPUNC+;
+--- lgmore.affix
+"]": RPUNC+;
+"[": LPUNC+;
+=== error-affix-syntax
+--- 4.0.affix
+")": RPUNC+
+"(": LPUNC+;
+=== error-affix-no-word-file
+--- 4.0.affix
+/en/words/lgmissing: UNITS+;
+=== affix-random
+--- 4.0.affix
+3: REGPARTS+;
+1 4: REGALTS+;
+"^.*$": REGPRE+;
+"^.*$": REGMID+;
+"^.*$": REGSUF+;
+=== error-affix-random-bad
+--- 4.0.affix
+99999: REGPARTS+;
+1,4: REGALTS+;
+=== affix-empty
+--- 4.0.affix
+% nothing

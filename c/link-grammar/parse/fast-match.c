@@ -14,6 +14,7 @@
 
 #include "api-structures.h"             // Sentence_s
 #include "connectors.h"
+#include "native-disjunct-data.h"
 #include "disjunct-utils.h"
 #include "fast-match.h"
 #include "string-set.h"
@@ -43,6 +44,32 @@
  * by unwinding this stack.
  */
 
+/* L-2.10: native storage shared by the Lisp matcher and the C oracle. */
+typedef int (*lg_fm_build_fn)(fast_matcher_t *,Sentence,unsigned int **);
+typedef int (*lg_fm_form_fn)(fast_matcher_t *,int,Connector *,int,Connector *,int,match_list_cache *,match_list_cache *);
+typedef void (*lg_fm_release_fn)(fast_matcher_t *);
+static lg_fm_build_fn lisp_fm_build;
+static lg_fm_form_fn lisp_fm_form;
+static lg_fm_release_fn lisp_fm_release;
+typedef int (*fm_storage_export_fn)(fast_matcher_t *);
+typedef Disjunct *(*fm_storage_element_fn)(fast_matcher_t *,size_t);
+typedef int (*fm_storage_push_fn)(fast_matcher_t *,Disjunct *);
+typedef int (*fm_storage_pop_fn)(fast_matcher_t *,size_t);
+static bool native_matcher_enabled;
+static fm_storage_export_fn storage_matcher_export;
+static fm_storage_element_fn storage_matcher_element;
+static fm_storage_push_fn storage_matcher_push;
+static fm_storage_pop_fn storage_matcher_pop;
+static TLS bool fm_verify;
+static TLS uint64_t fm_cache_cases[4],fm_nonzero_indices;
+static TLS uint64_t fm_build_c,fm_build_lisp,fm_form_c,fm_form_lisp,fm_verified_build,fm_verified_form,fm_failures;
+typedef struct {bool left,right;uint32_t index;} fm_flags;
+typedef struct {size_t n;Disjunct **d,**result;fm_flags *initial,*expected;} fm_verification;
+static void fm_verification_free(fast_matcher_t *c) {
+ fm_verification *v=c->verification;if(!v)return;
+ free(v->d);free(v->result);free(v->initial);free(v->expected);free(v);c->verification=NULL;
+}
+static void fm_failed(fast_matcher_t *c) {c->failed=true;c->sent->lisp_fast_match_error=true;}
 #define D_FAST_MATCHER 9 /* General debug level for this file. */
 
 #define MATCH_LIST_SIZE_INIT 4096 /* the initial size of the match-list stack */
@@ -73,6 +100,8 @@ struct sortbin_s
  */
 static void push_match_list_element(fast_matcher_t *ctxt, uint16_t id, Disjunct *d)
 {
+	if(ctxt->native_storage && !ctxt->native_c_access){if(storage_matcher_push(ctxt,d)<0)fm_failed(ctxt);return;}
+
 	if (ctxt->match_list_end >= ctxt->match_list_size)
 	{
 		ctxt->match_list_size *= MATCH_LIST_SIZE_INC;
@@ -92,8 +121,10 @@ static void push_match_list_element(fast_matcher_t *ctxt, uint16_t id, Disjunct 
 void free_fast_matcher(Sentence sent, fast_matcher_t *mchxt)
 {
 	if (NULL == mchxt) return;
+	if(lisp_fm_release) lisp_fm_release(mchxt);
+	fm_verification_free(mchxt);
 
-	free(mchxt->l_table[0]);
+	if(mchxt->l_table)free(mchxt->l_table[0]);
 	xfree(mchxt->match_list, mchxt->match_list_size * sizeof(*mchxt->match_list));
 	lgdebug(+6, "Sentence length %zu, match_list_size %zu\n",
 	        mchxt->size, mchxt->match_list_size);
@@ -228,13 +259,14 @@ static void sort_by_nearest_word(Match_node *m, sortbin *sbin, int nearest_word)
 #endif
 }
 
-fast_matcher_t* alloc_fast_matcher(const Sentence sent, unsigned int *ncu[])
+static fast_matcher_t* alloc_fast_matcher_c(const Sentence sent, unsigned int *ncu[])
 {
 	assert(sent->length > 0, "Sentence length is 0");
 
 	fast_matcher_t *ctxt;
 
 	ctxt = (fast_matcher_t *) xalloc(sizeof(fast_matcher_t));
+	ctxt->sent=sent;ctxt->failed=false;ctxt->verification=NULL;ctxt->native_storage=false;ctxt->native_c_access=false;
 	ctxt->size = sent->length;
 	ctxt->l_table_size = xalloc(2 * sent->length * sizeof(unsigned int));
 	ctxt->r_table_size = ctxt->l_table_size + sent->length;
@@ -557,7 +589,7 @@ static size_t terminate_match_list(fast_matcher_t *ctxt, uint16_t id,
  * immediately return an empty match list if there are no matches for lc.
  */
 size_t
-form_match_list(fast_matcher_t *ctxt, int w,
+form_match_list_c(fast_matcher_t *ctxt, int w,
                 Connector *lc, int lw,
                 Connector *rc, int rw,
                 match_list_cache *mlcl, match_list_cache *mlcr)
@@ -689,3 +721,199 @@ form_match_list(fast_matcher_t *ctxt, int w,
 
 	return terminate_match_list(ctxt, lid, front, w, lc, lw, rc, rw, mlcl, mlcr);
 }
+
+/* The test oracle freezes table contents before pool reuse. Addresses here
+ * identify the same sentence disjuncts, never Match_nodes or hash storage. */
+static uintptr_t *fm_table_image(fast_matcher_t *c,size_t *length) {
+ size_t n=1;
+ for(size_t w=0;w<c->size;w++) for(int dir=0;dir<2;dir++) {
+  size_t size=dir?c->r_table_size[w]:c->l_table_size[w];n+=1+size;
+  Match_node **t=dir?c->r_table[w]:c->l_table[w];
+  for(size_t h=0;h<size;h++) for(Match_node *m=t[h];m;m=m->next)n++;
+ }
+ uintptr_t *image=malloc(n*sizeof(*image));size_t i=0;image[i++]=c->size;
+ for(size_t w=0;w<c->size;w++) for(int dir=0;dir<2;dir++) {
+  size_t size=dir?c->r_table_size[w]:c->l_table_size[w];image[i++]=size;
+  Match_node **t=dir?c->r_table[w]:c->l_table[w];
+  for(size_t h=0;h<size;h++) {
+   for(Match_node *m=t[h];m;m=m->next)image[i++]=(uintptr_t)m->d;
+   image[i++]=0;
+  }
+ }
+ *length=i;return image;
+}
+static void fm_verification_init(fast_matcher_t *c) {
+ fm_verification *v=calloc(1,sizeof(*v));c->verification=v;
+ for(size_t w=0;w<c->size;w++)for(Disjunct *d=c->sent->word[w].d;d;d=d->next)v->n++;
+ size_t n=v->n?v->n:1;
+ v->d=malloc(n*sizeof(*v->d));v->result=malloc((n+1)*sizeof(*v->result));
+ v->initial=malloc(n*sizeof(*v->initial));v->expected=malloc(n*sizeof(*v->expected));
+ size_t i=0;for(size_t w=0;w<c->size;w++)for(Disjunct *d=c->sent->word[w].d;d;d=d->next){v->d[i++]=d;
+  /* The shadow comparison reads even untouched flags. Initialize these
+   * test-only fields before the first query, instead of reading stale unions. */
+  d->match_left=d->match_right=false;d->rcount_index=0;}
+}
+static fast_matcher_t *fm_new(Sentence sent,bool native) {
+ fast_matcher_t *c=calloc(1,sizeof(*c));c->sent=sent;c->size=sent->length;c->native_storage=native;
+ if(!native || fm_verify){c->l_table_size=calloc(2*c->size,sizeof(*c->l_table_size));c->r_table_size=c->l_table_size+c->size;
+ c->l_table=calloc(2*c->size,sizeof(*c->l_table));c->r_table=c->l_table+c->size;
+ c->match_list_size=MATCH_LIST_SIZE_INIT;c->match_list=malloc(c->match_list_size*sizeof(*c->match_list));}
+ if(sent->Match_node_pool)pool_reuse(sent->Match_node_pool);
+ else if(!native || fm_verify)sent->Match_node_pool=pool_new(__func__,"Match_node",2048,sizeof(Match_node),false,true,false);
+ return c;
+}
+fast_matcher_t *alloc_fast_matcher(const Sentence sent,unsigned int *ncu[]) {
+ /* L-2.15a: C reads the block for parsing; the Lisp matcher asks itself when not native. */
+ if(!lisp_fm_build || fm_verify) lg_kd_parse_views(sent);
+ uintptr_t *expected=NULL;size_t expected_n=0;
+ if(lisp_fm_build && fm_verify) {
+  unsigned int *copy[2];for(int dir=0;dir<2;dir++) {
+   copy[dir]=malloc(sent->length*sizeof(**copy));memcpy(copy[dir],ncu[dir],sent->length*sizeof(**copy));
+  }
+  fast_matcher_t *oracle=alloc_fast_matcher_c(sent,copy);
+  expected=fm_table_image(oracle,&expected_n);free_fast_matcher(sent,oracle);
+  free(copy[0]);free(copy[1]);
+ }
+ fast_matcher_t *c;
+ if(lisp_fm_build) {
+  fm_build_lisp++;c=fm_new(sent,native_matcher_enabled && lisp_fm_form);
+  if(lisp_fm_build(c,sent,ncu)<0)fm_failed(c);
+ } else {fm_build_c++;c=alloc_fast_matcher_c(sent,ncu);}
+ if(expected) {
+  if(!c->failed) {
+   if(c->native_storage && storage_matcher_export(c)<0)fm_failed(c);
+   size_t n=0;uintptr_t *actual=c->failed?NULL:fm_table_image(c,&n);
+   if(n!=expected_n || memcmp(expected,actual,n*sizeof(*actual))) {
+    fm_failures++;fm_failed(c);prt_error("Lisp fast-matcher tables differ from C\n");
+   } else fm_verified_build++;
+   free(actual);
+  }
+  free(expected);
+ }
+ if(fm_verify && !c->failed)fm_verification_init(c);
+ return c;
+}
+static fm_flags fm_get_flags(Disjunct *d) {return (fm_flags){d->match_left,d->match_right,d->rcount_index};}
+static void fm_set_flags(Disjunct *d,fm_flags f) {d->match_left=f.left;d->match_right=f.right;d->rcount_index=f.index;}
+size_t form_match_list(fast_matcher_t *c,int w,Connector *lc,int lw,Connector *rc,int rw,match_list_cache *ml,match_list_cache *mr) {
+ fm_cache_cases[(ml!=NULL)+2*(mr!=NULL)]++;
+ size_t front=c->match_list_end,expected_n=0;fm_verification *v=c->verification;
+ if(c->failed) {push_match_list_element(c,0,NULL);return front;}
+ if(!lisp_fm_form) {
+  if(c->native_storage && storage_matcher_export(c)<0){fm_failed(c);push_match_list_element(c,0,NULL);return front;}
+  c->native_c_access=true;fm_form_c++;size_t result=form_match_list_c(c,w,lc,lw,rc,rw,ml,mr);c->native_c_access=false;
+  if(c->native_storage){size_t end=c->match_list_end;pop_match_list(c,front);for(size_t i=front;i<end;i++)push_match_list_element(c,0,c->match_list[i]);}
+  return result;
+ }
+ if(v) {
+  for(size_t i=0;i<v->n;i++)v->initial[i]=fm_get_flags(v->d[i]);
+  c->native_c_access=true;form_match_list_c(c,w,lc,lw,rc,rw,ml,mr);c->native_c_access=false;
+  expected_n=c->match_list_end-front;
+  assert(expected_n<=v->n+1,"Duplicate match candidates");
+  memcpy(v->result,c->match_list+front,expected_n*sizeof(*v->result));
+  for(size_t i=0;i<v->n;i++) {v->expected[i]=fm_get_flags(v->d[i]);fm_set_flags(v->d[i],v->initial[i]);}
+  c->match_list_end=front;
+ }
+ fm_form_lisp++;
+ if(lisp_fm_form(c,w,lc,lw,rc,rw,ml,mr)<0)fm_failed(c);
+ if(!c->failed && (c->match_list_end<=front || get_match_list_element(c,c->match_list_end-1)!=NULL))fm_failed(c);
+ if(v && !c->failed) {
+  bool same=c->match_list_end-front==expected_n;
+  if(same)for(size_t i=0;i<expected_n && same;i++)same=v->result[i]==get_match_list_element(c,front+i);
+  for(size_t i=0;i<v->n && same;i++) {
+   fm_flags a=fm_get_flags(v->d[i]),b=v->expected[i];
+   same=a.left==b.left && a.right==b.right && a.index==b.index;
+  }
+  if(same)fm_verified_form++;
+  else {fm_failures++;fm_failed(c);prt_error("Lisp fast-matcher candidates or flags differ from C\n");}
+ }
+ if(!c->failed && mr) for(size_t i=front;i<c->match_list_end && get_match_list_element(c,i);i++)
+  if(get_match_list_element(c,i)->match_right && get_match_list_element(c,i)->rcount_index>0)fm_nonzero_indices++;
+ if(c->failed) {pop_match_list(c,front);push_match_list_element(c,0,NULL);}
+ return front;
+}
+#define FM_API(ret,name,args) link_public_api(ret) name args;ret name args
+FM_API(void,lg_set_fast_matcher,(lg_fm_build_fn build,lg_fm_form_fn form,lg_fm_release_fn release)) {lisp_fm_build=build;lisp_fm_form=form;lisp_fm_release=release;}
+FM_API(Sentence,lg_fm_sentence,(fast_matcher_t *c)) {return c->sent;}
+FM_API(int,lg_fm_ncu,(unsigned int **a,int dir,int w)) {return a[dir][w];}
+FM_API(void,lg_fm_set_ncu,(unsigned int **a,int dir,int w,unsigned int n)) {a[dir][w]=n;}
+FM_API(void,lg_fm_headers,(fast_matcher_t *c,unsigned int **a)) {
+ size_t n=0;for(size_t w=0;w<c->size;w++)for(int dir=0;dir<2;dir++)n+=a[dir][w];
+ Match_node **block=calloc(n,sizeof(*block)),**p=block;
+ for(size_t w=0;w<c->size;w++)for(int dir=0;dir<2;dir++) {
+  if(dir) {c->r_table[w]=p;c->r_table_size[w]=a[dir][w];}
+  else {c->l_table[w]=p;c->l_table_size[w]=a[dir][w];}
+  p+=a[dir][w];
+ }
+}
+FM_API(unsigned int,lg_fm_size,(fast_matcher_t *c,int w,int dir)) {return dir?c->r_table_size[w]:c->l_table_size[w];}
+FM_API(Match_node *,lg_fm_head,(fast_matcher_t *c,int w,int dir,unsigned int h)) {return (dir?c->r_table[w]:c->l_table[w])[h];}
+FM_API(void,lg_fm_set_head,(fast_matcher_t *c,int w,int dir,unsigned int h,Match_node *m)) {(dir?c->r_table[w]:c->l_table[w])[h]=m;}
+FM_API(Match_node *,lg_fm_node,(Sentence s,Disjunct *d)) {Match_node *m=pool_alloc(s->Match_node_pool);m->d=d;m->next=NULL;return m;}
+FM_API(Disjunct *,lg_fm_disjunct,(Match_node *m)) {return m->d;}
+FM_API(Match_node *,lg_fm_next,(Match_node *m)) {return m->next;}
+FM_API(void,lg_fm_set_next,(Match_node *m,Match_node *next)) {m->next=next;}
+FM_API(uint64_t,lg_fm_end,(fast_matcher_t *c)) {return c->match_list_end;}
+FM_API(void,lg_fm_push,(fast_matcher_t *c,Disjunct *d)) {push_match_list_element(c,0,d);}
+FM_API(Disjunct *,lg_fm_cached_disjunct,(match_list_cache *m,unsigned int i)) {return m[i].d;}
+FM_API(void,lg_fm_index,(Disjunct *d,unsigned int i)) {d->rcount_index=i;}
+FM_API(gword_set *,lg_fm_origins,(Connector *c)) {return (gword_set *)c->originating_gword;}
+FM_API(gword_set *,lg_fm_origin_next,(gword_set *s)) {return s->next;}
+FM_API(Gword *,lg_fm_origin_word,(gword_set *s)) {return s->o_gword;}
+FM_API(int,lg_fm_failed,(fast_matcher_t *c)) {return c->failed;}
+FM_API(void,lg_fm_verify,(int on)) {fm_verify=!!on;}
+/* L-2.14s: the native parse (src/native-parse.lisp) runs only when C does
+ * not compare the matcher with its own. */
+FM_API(int,lg_fm_verifying,(void)) {return fm_verify;}
+FM_API(void,lg_fm_reset_stats,(void)) {fm_build_c=fm_build_lisp=fm_form_c=fm_form_lisp=fm_verified_build=fm_verified_form=fm_failures=0;memset(fm_cache_cases,0,sizeof(fm_cache_cases));fm_nonzero_indices=0;}
+FM_API(uint64_t,lg_fm_stat,(int f)) {switch(f){case 0:return fm_build_c;case 1:return fm_build_lisp;case 2:return fm_form_c;case 3:return fm_form_lisp;case 4:return fm_verified_build;case 5:return fm_verified_form;case 6:return fm_failures;case 7:case 8:case 9:case 10:return fm_cache_cases[f-7];case 11:return fm_nonzero_indices;default:abort();}}
+FM_API(int,lg_fm_alt_oracle,(Connector *a,Connector *b)) {gword_cache g={0};return alt_connection_possible(a,b,&g);}
+FM_API(int,lg_fm_extracting,(fast_matcher_t *c)) {return c->sent->num_linkages_found>0;}
+FM_API(Disjunct *,lg_fm_element,(fast_matcher_t *c,uint64_t i)) {return get_match_list_element(c,i);}
+/* Small Wordgraph fixture: sentence words, two split alternatives, nested
+ * alternatives and merged origin sets. Only storage is constructed here. */
+typedef struct {Gword word[8];gword_set set[12];Connector con[10];} fm_fixture;
+FM_API(fm_fixture *,lg_fm_fixture,(void)) {
+ fm_fixture *f=calloc(1,sizeof(*f));
+ for(int i=0;i<8;i++) {f->word[i].alternative_id=&f->word[i];f->word[i].subword="fixture";}
+ f->word[1].unsplit_word=&f->word[0];f->word[7].unsplit_word=&f->word[0];
+ for(int i=2;i<=4;i++)f->word[i].unsplit_word=&f->word[1];
+ f->word[3].alternative_id=&f->word[2];
+ f->word[5].unsplit_word=f->word[6].unsplit_word=&f->word[2];
+ for(int i=0;i<8;i++) {
+  wordgraph_hier_position(&f->word[i]);f->set[i].o_gword=&f->word[i];f->con[i].originating_gword=&f->set[i];
+ }
+ f->set[8].o_gword=&f->word[4];f->set[8].next=&f->set[9];f->set[9].o_gword=&f->word[2];
+ f->set[10].o_gword=&f->word[5];f->set[10].next=&f->set[11];f->set[11].o_gword=&f->word[6];
+ f->con[8].originating_gword=&f->set[8];f->con[9].originating_gword=&f->set[10];return f;
+}
+FM_API(Connector *,lg_fm_fixture_connector,(fm_fixture *f,int i)) {return &f->con[i];}
+FM_API(void,lg_fm_fixture_free,(fm_fixture *f)) {for(int i=0;i<8;i++)free((void *)f->word[i].hier_position);free(f);}
+#undef FM_API
+#undef FM_API
+
+link_public_api(void) lg_set_matcher_storage(int on,fm_storage_export_fn e,fm_storage_element_fn get,fm_storage_push_fn push,fm_storage_pop_fn pop);
+void lg_set_matcher_storage(int on,fm_storage_export_fn e,fm_storage_element_fn get,fm_storage_push_fn push,fm_storage_pop_fn pop) {
+ native_matcher_enabled=!!on;storage_matcher_export=e;storage_matcher_element=get;storage_matcher_push=push;storage_matcher_pop=pop;
+}
+Disjunct *lg_fm_storage_element(fast_matcher_t *c,size_t i) {return storage_matcher_element(c,i);}
+void lg_fm_storage_pop(fast_matcher_t *c,size_t i) {if(storage_matcher_pop(c,i)<0)fm_failed(c);}
+link_public_api(int) lg_fm_native_storage(fast_matcher_t *c);
+int lg_fm_native_storage(fast_matcher_t *c) {return c->native_storage;}
+link_public_api(void) lg_fm_storage_end(fast_matcher_t *c,size_t n);
+void lg_fm_storage_end(fast_matcher_t *c,size_t n) {c->match_list_end=n;}
+link_public_api(void) lg_fm_storage_fail(fast_matcher_t *c);
+void lg_fm_storage_fail(fast_matcher_t *c) {fm_failed(c);}
+link_public_api(void) lg_fm_storage_headers(fast_matcher_t *c);
+void lg_fm_storage_headers(fast_matcher_t *c) {
+ if(!c->l_table_size){c->l_table_size=calloc(2*c->size,sizeof(*c->l_table_size));c->r_table_size=c->l_table_size+c->size;}
+ if(!c->l_table){c->l_table=calloc(2*c->size,sizeof(*c->l_table));c->r_table=c->l_table+c->size;}
+ free(c->l_table[0]);memset(c->l_table,0,2*c->size*sizeof(*c->l_table));
+ if(c->sent->Match_node_pool)pool_reuse(c->sent->Match_node_pool);
+ else c->sent->Match_node_pool=pool_new(__func__,"Match_node",2048,sizeof(Match_node),false,true,false);
+ if(c->match_list_size<=c->match_list_end){c->match_list_size=MAX(MATCH_LIST_SIZE_INIT,c->match_list_end+1);c->match_list=realloc(c->match_list,c->match_list_size*sizeof(*c->match_list));}
+}
+link_public_api(unsigned int) lg_fm_storage_records(fast_matcher_t *c);
+unsigned int lg_fm_storage_records(fast_matcher_t *c) {return pool_num_elements_issued(c->sent->Match_node_pool);}
+link_public_api(int) lg_fm_storage_verified(fast_matcher_t *c);
+int lg_fm_storage_verified(fast_matcher_t *c) {return c->verification!=NULL;}

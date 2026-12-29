@@ -33,6 +33,7 @@
 #include "string-set.h"
 #include "tok-structures.h"
 #include "wordgraph.h"
+#include "native-token-data.h"
 
 #ifdef __APPLE__
 #define POPEN_DOT
@@ -551,6 +552,7 @@ static void wordgraph_unlink_xtmpfile(void)
  */
 bool sentence_display_wordgraph(Sentence sent, const char *modestr)
 {
+	lg_nt_word_views(sent); /* L-2.15g: C reads the words */
 	dyn_str *wgd;
 	char *gvf_name = NULL;
 	bool generate_gvfile = test_enabled("gvfile"); /* keep it for debug */
@@ -646,6 +648,7 @@ finish:
 #else
 bool sentence_display_wordgraph(Sentence sent, const char *modestr)
 {
+	lg_nt_word_views(sent); /* L-2.15g: C reads the words */
 	prt_error("Error: Library not configured with wordgraph-display\n");
 	return false;
 }

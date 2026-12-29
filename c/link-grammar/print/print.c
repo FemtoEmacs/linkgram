@@ -12,6 +12,8 @@
 /*************************************************************************/
 
 #include "api-structures.h"
+#include "native-token-data.h"
+#include "native-disjunct-data.h"
 #include "connectors.h"
 #include "dict-common/dict-utils.h"     // size_of_expression
 #include "disjunct-utils.h"
@@ -204,6 +206,7 @@ static void print_a_link(dyn_str * s, const Linkage linkage, LinkIdx link)
  */
 char * linkage_print_links_and_domains(const Linkage linkage)
 {
+	if (!lg_lk_reader(linkage)) return NULL; /* L-2.15a, L-2.15e */
 	int link, longest, j;
 	int N_links = linkage_get_num_links(linkage);
 	dyn_str * s = dyn_str_new();
@@ -242,6 +245,7 @@ char * linkage_print_links_and_domains(const Linkage linkage)
 
 char * linkage_print_disjuncts(const Linkage linkage)
 {
+	if (!lg_lk_reader(linkage)) return NULL; /* L-2.15a, L-2.15e */
 	const char * dj;
 	int w;
 	dyn_str * s = dyn_str_new();
@@ -295,6 +299,7 @@ static char *
 build_linkage_postscript_string(const Linkage linkage,
                                 bool display_walls, ps_ctxt_t *pctx)
 {
+	if (!lg_lk_reader(linkage)) return NULL; /* L-2.15a, L-2.15e */
 	bool print_word_0 = true, print_word_N = true;
 	int N_links = linkage->num_links;
 	Link *ppla = linkage->link_array;
@@ -435,7 +440,7 @@ static void sort_link_lengths(Link *ppla, link_by_length *ll,
 		ll_tmp[j].len = (unsigned int)(lnk->rw - lnk->lw);
 	}
 
-	qsort(lla, N_links, sizeof(*lla), by_link_len);
+	lg_qsort(lla, N_links, sizeof(*lla), by_link_len);
 
 	/* Return the sort result through the ll parameter. */
 	for (unsigned int j = 0; j < N_links; j++)
@@ -469,6 +474,7 @@ linkage_print_diagram_ctxt(const Linkage linkage,
                            size_t x_screen_width,
                            ps_ctxt_t *pctx)
 {
+	if (!lg_lk_reader(linkage)) return NULL; /* L-2.15a, L-2.15e */
 	if (x_screen_width <= 2)
 	{
 		prt_error("Error: Cannot print diagram: "
@@ -852,6 +858,7 @@ void linkage_free_pp_msgs(char * s)
 
 void print_disjunct_counts(Sentence sent)
 {
+	lg_nt_word_views(sent); /* L-2.15g: C reads the words */
 	size_t i;
 	int dcnt;
 	int t = 0;
@@ -1284,6 +1291,7 @@ void print_sentence_word_alternatives(dyn_str *s, Sentence sent,
         char * (*display)(Dictionary, const char *, const void **),
         const void **arg, struct tokenpos *tokenpos)
 {
+	lg_nt_word_views(sent); /* L-2.15g: C reads the words */
 	size_t wi;   /* Internal sentence word index */
 	size_t ai;   /* Index of a word alternative */
 	size_t sentlen = sent->length;     /* Shortened if there is a right-wall */
@@ -1483,6 +1491,7 @@ void print_sentence_word_alternatives(dyn_str *s, Sentence sent,
 // Use for debug and error printing.
 void print_sentence_context(Sentence sent, dyn_str *outbuf)
 {
+	lg_nt_word_views(sent); /* L-2.15g: C reads the words */
 	size_t i, j;
 	const char **a, **b;
 

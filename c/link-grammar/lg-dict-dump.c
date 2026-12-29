@@ -39,6 +39,8 @@
 #include "connectors.h"
 #include "dict-common/dict-affix.h"
 #include "dict-common/dict-common.h"
+#include "dict-common/native-dictionary.h"
+#include "native-token-data.h"
 #include "dict-common/dict-defines.h"
 #include "dict-common/dict-structures.h"
 #include "link-includes.h"
@@ -165,6 +167,7 @@ static void put_dictionary(FILE *f, Dictionary dict, const char *what)
 	seen_t seen = { calloc(1024, sizeof(void *)), calloc(1024, sizeof(unsigned int)), 1024, 0 };
 	unsigned int next = 0;
 
+	lg_ap_views(dict);
 	fprintf(f, "%s entries=%d\n", what, dict->num_entries);
 	fprintf(f, "defines %u\n", dict->dfine.size);
 	for (unsigned int i = 0; i < dict->dfine.size; i++)
@@ -206,6 +209,7 @@ static void put_dictionary(FILE *f, Dictionary dict, const char *what)
 link_public_api(int) lg_dict_dump(Dictionary dict, const char *path);
 int lg_dict_dump(Dictionary dict, const char *path)
 {
+	if (!lg_md_publish(dict) || !lg_nd_publish(dict)) return 0;
 	FILE *f = fopen(path, "w");
 	if (f == NULL) return 0;
 	put_dictionary(f, dict, "dictionary");
@@ -352,6 +356,7 @@ int lg_dict_dump_disjuncts(Dictionary dict, const char *path, float max_cost,
 	FILE *f = fopen(path, "w");
 	if (f == NULL) return 0;
 
+	if (!lg_md_publish(dict) || !lg_nd_publish(dict)) { fclose(f); return 0; }
 	/* as display_disjuncts() in print-dict.c does */
 	Parse_Options opts = parse_options_create();
 	if (!setup_dialect(dict, opts)) { fclose(f); parse_options_delete(opts); return 0; }

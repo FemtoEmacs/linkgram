@@ -474,7 +474,7 @@ static Exp * make_dir_connector(Dictionary dict, FileCursor fcurs, int i)
  * Add an optional macro/word tag, for expression debugging.
  * Enabled by !test="macro-tag". This tag is used only in expression printing.
  */
-static unsigned int exptag_macro_add(Dictionary dict, const char *tag)
+unsigned int exptag_macro_add(Dictionary dict, const char *tag)
 {
 	expression_tag *mt = dict->macro_tag;
 	if (mt == NULL) return 0;
@@ -1402,3 +1402,31 @@ void lg_dict_finish(Dictionary dict)
 	dict->root = dsw_tree_to_vine(dict->root);
 	dict->root = dsw_vine_to_tree(dict->root, dict->num_entries);
 }
+
+/* linkgram, L-2.17a: a dictionary read into Lisp records
+ * (src/dictionary-records.lisp) asks C only for the following.  Bit 0:
+ * DICT's words can be Lisp's (a dictionary, not an affix file, not for
+ * generation, nothing read yet); bit 1: macros are tagged. */
+link_public_api(int) lg_dict_records_mode(Dictionary dict);
+int lg_dict_records_mode(Dictionary dict)
+{
+	if ((dict->insert_entry != insert_list) || IS_GENERATION(dict) ||
+	    IS_DYNAMIC_DICT(dict) || (dict->root != NULL)) return 0;
+	return 1 + ((dict->macro_tag != NULL) ? 2 : 0);
+}
+link_public_api(condesc_t *) lg_dict_condesc(Dictionary dict, const char *name);
+condesc_t *lg_dict_condesc(Dictionary dict, const char *name)
+{
+	return condesc_add(&dict->contable, string_set_add(name, dict->string_set));
+}
+/* The number of the dialect tag TOKEN, or -1 with *BAD the character that
+ * makes it an invalid name. */
+link_public_api(int) lg_dict_dialect_tag(Dictionary dict, const char *token, char *bad);
+int lg_dict_dialect_tag(Dictionary dict, const char *token, char *bad)
+{
+	const char *b = valid_dialect_name(token);
+	if (b != NULL) { *bad = *b; return -1; }
+	return (int)exptag_dialect_add(dict, token);
+}
+link_public_api(int) lg_dict_test_enabled(const char *name);
+int lg_dict_test_enabled(const char *name) { return !!test_enabled(name); }

@@ -13,15 +13,20 @@
 /*************************************************************************/
 
 #include "api-structures.h"
+#include "native-sentence-data.h"
 #include "connectors.h"
 #include "disjunct-utils.h"
 #include "dict-common/dict-common.h"    // contable
 #include "linkage/analyze-linkage.h"    // intersect_strings
 #include "post-process/post-process.h"
+#include "post-process/pp_knowledge.h"
 #include "post-process/pp-structures.h"
 #include "print/print.h"                // print_disjunct_counts
 
+#include <limits.h>
+#include "print/print-util.h"
 #include "prune.h"
+#include "native-disjunct-data.h"
 #include "resources.h"
 #include "string-set.h"
 #include "tokenize/word-structures.h"   // Word_struct
@@ -137,8 +142,119 @@ struct prune_context_s
 	Sentence sent;
 
 	int power_cost;   /* for debug - shown in the verbose output */
+	bool native_storage;
+	mlink_table *native_ml;
+	unsigned int *native_ncu[2];
+	bool counts_needed; /* Result from Lisp pruning coordination. */
+	bool lisp_failed; /* Never retry C after a failed Lisp mutation. */
 	int N_xlink;      /* counts linked interval link-crossing rejections */
 };
+
+/* L-2.14k: C context fields are interoperability views during Lisp pruning. */
+static int (*kd_pc_callback)(prune_context *,Tracon_sharing *,mlink_table *,int);
+link_public_api(void) lg_kp_callbacks(int (*fn)(prune_context *,Tracon_sharing *,mlink_table *,int));
+void lg_kp_callbacks(int (*fn)(prune_context *,Tracon_sharing *,mlink_table *,int)){kd_pc_callback=fn;}
+/* L-2.7: Lisp owns power-pruning decisions. C retains packed memory and
+ * hash storage, and the original algorithm is the independent oracle. */
+typedef int (*lg_power_fn)(prune_context *, Parse_Options);
+static lg_power_fn lisp_power_prune = NULL;
+static TLS bool power_test_mode;
+static TLS unsigned int power_c_calls, power_lisp_calls, aux_c_calls, aux_lisp_calls;
+link_public_api(void) lg_dp_reset_calls(void);
+void lg_dp_reset_calls(void) {power_c_calls=power_lisp_calls=aux_c_calls=aux_lisp_calls=0;}
+link_public_api(unsigned int) lg_dp_calls(int);
+unsigned int lg_dp_calls(int lisp) {return lisp ? power_lisp_calls : power_c_calls;}
+link_public_api(void) lg_dp_prune_length(Sentence,int);
+void lg_dp_prune_length(Sentence s,int n) {s->min_len_multi_pruning=n;lg_so_sentence_changed(s,9);}
+static TLS dyn_str *power_trace;
+link_public_api(void) lg_set_power_prune(lg_power_fn);
+void lg_set_power_prune(lg_power_fn fn) { lisp_power_prune = fn; }
+link_public_api(int) lg_dp_test_mode(int);
+int lg_dp_test_mode(int enabled) { power_test_mode=!!enabled; return power_test_mode; }
+bool lg_power_test_mode(void) { return power_test_mode; }
+link_public_api(char *) lg_dp_take_trace(void);
+char *lg_dp_take_trace(void) {
+ if (!power_trace) return strdup("");
+ char *s=dyn_str_take(power_trace); power_trace=NULL; return s;
+}
+/* L-2.8 owns the remaining pruning algorithms and their coordination. */
+typedef int (*lg_pruning_fn)(prune_context *,Tracon_sharing *,Parse_Options,mlink_table *);
+static lg_pruning_fn lisp_pruning;
+static Connector mandatory_bad_connector = { .nearest_word = BAD_WORD };
+static TLS int *pp_use_before;
+link_public_api(void) lg_set_pruning(lg_pruning_fn);
+void lg_set_pruning(lg_pruning_fn fn) {lisp_pruning=fn;}
+link_public_api(unsigned int) lg_ap_calls(int);
+unsigned int lg_ap_calls(int lisp) {return lisp ? aux_lisp_calls : aux_c_calls;}
+static pp_knowledge *ap_knowledge(Sentence s)
+{return s->postprocessor ? s->postprocessor->knowledge : NULL;}
+link_public_api(void) lg_ap_pp_begin(Sentence);
+void lg_ap_pp_begin(Sentence s) {
+ free(pp_use_before); pp_use_before=NULL;
+ pp_knowledge *k=ap_knowledge(s);
+ if(!power_test_mode || !k) return;
+ pp_use_before=malloc(k->n_contains_one_rules*sizeof(int));
+ for(size_t i=0;i<k->n_contains_one_rules;i++){pp_use_before[i]=pp_rule_use_get(k,0,i);if(pp_use_before[i]<0){s->lisp_post_process_error=true;break;}}
+}
+static uint64_t ap_hash_int(uint64_t h,uint64_t v) {
+ for(int i=0;i<8;i++) {h^=v&255;h*=UINT64_C(1099511628211);v>>=8;} return h;
+}
+static uint64_t ap_hash_string(uint64_t h,const char *s) {
+ do {h^=(unsigned char)*s;h*=UINT64_C(1099511628211);} while(*s++); return h;
+}
+/* Compare marking immediately, before a following power pass can erase it. */
+link_public_api(void) lg_ap_observe(prune_context *,mlink_table *,int,int);
+void lg_ap_observe(prune_context *pc,mlink_table *ml,int kind,int result) {
+ if(!power_test_mode) return;
+ uint64_t h=UINT64_C(14695981039346656037);
+ Sentence s=pc->sent;
+ for(WordIdx w=0;w<s->length;w++) {
+  h=ap_hash_int(h,w);h=ap_hash_int(h,s->word[w].optional);
+  for(Disjunct *d=s->word[w].d;d;d=d->next) {
+   h=ap_hash_int(h,1);h=ap_hash_int(h,d->is_category);
+   if(!d->is_category) {
+    uint32_t cost;memcpy(&cost,&d->cost,sizeof(cost));
+    h=ap_hash_int(h,cost);h=ap_hash_string(h,d->word_string);
+   }
+   for(int dir=0;dir<2;dir++) {
+    h=ap_hash_int(h,dir);
+    for(Connector *c=dir?d->right:d->left;c;c=c->next) {
+     if(!c->desc) {h=ap_hash_int(h,UINT64_MAX);continue;}
+     h=ap_hash_string(h,c->desc->more->string);
+     h=ap_hash_int(h,c->nearest_word);h=ap_hash_int(h,c->farthest_word);
+     h=ap_hash_int(h,(uint32_t)c->refcount);h=ap_hash_int(h,c->prune_pass);
+     h=ap_hash_int(h,c->multi);h=ap_hash_int(h,c->shallow);
+    }
+    h=ap_hash_int(h,UINT64_MAX-1);
+   }
+  }
+  h=ap_hash_int(h,0);
+ }
+ append_string(power_trace,"aux %d result %d hash %016llx\n",kind,result,(unsigned long long)h);
+ if(kind==0) {
+  for(WordIdx w=0;w<s->length;w++)
+   append_string(power_trace,"ml %zu %u %u %u %u %u %u %u %u\n",(size_t)w,
+    ml[w].nw[0],ml[w].nw[1],ml[w].nw_perjet[0],ml[w].nw_perjet[1],
+    ml[w].nw_unidir[0],ml[w].nw_unidir[1],ml[w].fw[0],ml[w].fw[1]);
+ }
+ if(kind==2) {
+  pp_knowledge *k=ap_knowledge(s);
+  if(k && pp_use_before) for(size_t i=0;i<k->n_contains_one_rules;i++) {
+   int current=pp_rule_use_get(k,0,i);if(current<0){s->lisp_post_process_error=true;pc->lisp_failed=true;break;}int delta=current-pp_use_before[i];
+   if(delta) append_string(power_trace,"rule %zu used %d\n",i,delta);
+  }
+  free(pp_use_before);pp_use_before=NULL;
+ }
+}
+
+static void lg_dp_snapshot(Sentence,unsigned int,bool);
+link_public_api(void) lg_dp_record_pass(prune_context *);
+void lg_dp_record_pass(prune_context *pc) {
+ if (power_trace) append_string(power_trace,
+  "pass %u changed %d deleted %d %d nulls %u cost %d xlink %d\n",
+  pc->pass_number,pc->N_changed,pc->N_deleted[0],pc->N_deleted[1],
+  pc->null_words,pc->power_cost,pc->N_xlink);
+}
 
 #ifdef DEBUG
 GNUC_UNUSED static void print_power_table_entry(power_table *pt, int w, int dir)
@@ -241,8 +357,9 @@ static void power_table_delete(power_table *pt)
 {
 	pool_delete(pt->memory_pool);
 	free(pt->table_size[0]);
-	free(pt->table[0][0]);
+	if(pt->table[0])free(pt->table[0][0]);
 	free(pt->table[0]);
+	memset(pt,0,sizeof(*pt));
 }
 
 static C_list **get_power_table_entry(unsigned int size, C_list **t,
@@ -1021,6 +1138,7 @@ static bool check_null_word(prune_context *pc, int w)
 static bool pruning_pass_end(prune_context *pc, const char *pass_dir,
                              int *prune_total)
 {
+	lg_dp_record_pass(pc);
 	int total = pc->N_deleted[0] + pc->N_deleted[1];
 
 	char xlink_found[32] = "";
@@ -1063,7 +1181,7 @@ static bool pruning_pass_end(prune_context *pc, const char *pass_dir,
  *  words indicates there will be no parse with the given pc->null_links,
  *  return -1. Else return the number of discarded disjuncts.
  */
-static int power_prune(Sentence sent, prune_context *pc, Parse_Options opts)
+static int power_prune_c(Sentence sent, prune_context *pc, Parse_Options opts)
 {
 	int total_deleted = 0;
 	bool extra_null_word = false;
@@ -1189,6 +1307,15 @@ static int power_prune(Sentence sent, prune_context *pc, Parse_Options opts)
 
 	if (extra_null_word && !pc->always_parse) return -1;
 	return total_deleted;
+}
+
+static int power_prune(Sentence sent, prune_context *pc, Parse_Options opts)
+{
+ if (!lisp_power_prune) {power_c_calls++; return power_prune_c(sent,pc,opts);}
+ power_lisp_calls++;
+ int result=lisp_power_prune(pc,opts);
+ if (result == -2) pc->lisp_failed=true;
+ return result;
 }
 
 /* ===================================================================
@@ -1654,6 +1781,7 @@ static int pp_prune(Sentence sent, Tracon_sharing *ts, Parse_Options opts)
 	if (!opts->perform_pp_prune) return 0;
 
 	pp_knowledge *knowledge = sent->postprocessor->knowledge;
+	if(!pp_rules_refresh(knowledge)){sent->lisp_post_process_error=true;return 0;}
 	multiset_table *cmt = cms_table_new(sent);
 	Tracon_list *tl = ts->tracon_list;
 
@@ -1723,7 +1851,7 @@ static int pp_prune(Sentence sent, Tracon_sharing *ts, Parse_Options opts)
 			ppdebug("DELETE %s refcount %d\n", connector_string(c), c->refcount);
 			c->nearest_word = BAD_WORD;
 			Cname_deleted++;
-			rule->use_count++;
+			if(!pp_rule_use_add(knowledge,0,i)){sent->lisp_post_process_error=true;cms_table_delete(cmt);return -2;}
 		}
 	}
 
@@ -2000,7 +2128,6 @@ static mlink_table *build_mlink_table(Sentence sent, mlink_table *ml)
 static unsigned int cross_mlink_prune(Sentence sent, mlink_table *ml)
 {
 	int N_deleted[2] = {0}; /* Counts deletions: 0: initial 1: by mem. sharing */
-	static Connector bad_connector = { .nearest_word = BAD_WORD };
 
 	for (unsigned int w = 0; w < sent->length; w++)
 	{
@@ -2034,7 +2161,7 @@ static unsigned int cross_mlink_prune(Sentence sent, mlink_table *ml)
 						 * Naturally there are no connectors to assign BAD_WORD
 						 * to. So use a dummy one. The same is done for the
 						 * other direction. */
-						d->left = &bad_connector;
+						d->left = &mandatory_bad_connector;
 						N_deleted[0]++;
 					}
 					continue;
@@ -2072,7 +2199,7 @@ static unsigned int cross_mlink_prune(Sentence sent, mlink_table *ml)
 					/* See the comments in the handling of the other direction. */
 					if ((nw0 == fw0) || ((d->left->nearest_word < fw0) && PR(0)))
 					{
-						d->right = &bad_connector;
+						d->right = &mandatory_bad_connector;
 						N_deleted[0]++;
 						PR(0);
 					}
@@ -2170,10 +2297,25 @@ unsigned int pp_and_power_prune(Sentence sent, Tracon_sharing *ts,
                                 unsigned int null_count, Parse_Options opts,
                                 unsigned int *ncu[2])
 {
+	if (power_test_mode) {
+	 if (power_trace) dyn_str_delete(power_trace);
+	 power_trace=dyn_str_new();
+	}
+	unsigned int min_nulls = sent->null_count;
 	prune_context pc = {0};
 	power_table pt;
+	memset(&pt, 0, sizeof(pt));
 
-	power_table_init(sent, ts, &pt);
+	/* L-2.14v (linkgram): when Lisp prunes on its native records, it builds
+	 * the power tables itself and C keeps no copy of the block's records
+	 * (src/native-prune.lisp); otherwise C reads its copies: Lisp makes them
+	 * first (operation 6). */
+	bool native_prune = ts->native_id && lisp_pruning && lisp_power_prune && kd_pc_callback;
+	if (!native_prune)
+	{
+		if (!lg_kd_action(sent, ts, 6)) {pc.lisp_failed=true; return UINT_MAX;}
+		power_table_init(sent, ts, &pt);
+	}
 
 	bool no_mlink = !!test_enabled("no-mlink");
 	mlink_table *ml = alloca(sent->length * sizeof(*pc.ml));
@@ -2186,34 +2328,67 @@ unsigned int pp_and_power_prune(Sentence sent, Tracon_sharing *ts,
 	pc.is_null_word = alloca(sent->length * sizeof(*pc.is_null_word));
 	memset(pc.is_null_word, 0, sent->length * sizeof(*pc.is_null_word));
 
-	int num_deleted = power_prune(sent, &pc, opts); /* pc->ml is NULL here */
+if(native_prune) {
+ pc.native_ml=ml;
+ if(kd_pc_callback(&pc,ts,ml,0)!=1){pc.lisp_failed=true;goto prune_end;}
+ pc.native_storage=true;
+}
+if(lisp_pruning) {
+ aux_lisp_calls++;
+ int result=lisp_pruning(&pc,ts,opts,ml);
+ if(result<0 || pc.lisp_failed || sent->lisp_post_process_error) {pc.lisp_failed=true;goto prune_end;}
+ min_nulls=(unsigned int)result;
+ if(pc.native_storage) {
+ if(kd_pc_callback(&pc,ts,ml,1)!=1){pc.lisp_failed=true;goto prune_end;}
+ pc.native_ncu[0]=ncu[0];pc.native_ncu[1]=ncu[1];
+ if(pc.counts_needed && kd_pc_callback(&pc,ts,ml,3)!=1)pc.lisp_failed=true;
+} else if(pc.counts_needed) get_num_con_uc(sent,&pt,ncu);
+ goto prune_end;
+}
+aux_c_calls++;
+
+	int num_deleted = power_prune(sent, &pc, opts);
+	if (pc.lisp_failed) goto prune_end; /* No retry after a failed callback. */
 
 	if ((num_deleted > 0) && !no_mlink)
 	{
 		pc.ml = build_mlink_table(sent, ml);
+		lg_ap_observe(&pc,ml,0,pc.ml!=NULL);
 		print_time(opts, "Built mlink_table%s", pc.ml ? "" : " (empty)");
 		if (pc.ml != NULL)
 		{
-			if (null_count == 0)
-				cross_mlink_prune(sent, pc.ml);
+			if (null_count == 0) {
+				int marked=cross_mlink_prune(sent, pc.ml);
+				lg_ap_observe(&pc,pc.ml,1,marked);
+			}
 			num_deleted = power_prune(sent, &pc, opts);
+			if (pc.lisp_failed) goto prune_end;
 		}
 	}
 
 	if (num_deleted != -1)
 	{
-		if (pp_prune(sent, ts, opts) > 0)
+		lg_ap_pp_begin(sent);
+		int pp_deleted=pp_prune(sent,ts,opts);
+		if(sent->lisp_post_process_error){pc.lisp_failed=true;goto prune_end;}
+		lg_ap_observe(&pc,NULL,2,pp_deleted);
+		if (pp_deleted > 0)
 			num_deleted = power_prune(sent, &pc, opts);
+		if (pc.lisp_failed) goto prune_end;
 
 		if ((num_deleted > 0) && !no_mlink)
 		{
 			pc.ml = build_mlink_table(sent, ml);
+		lg_ap_observe(&pc,ml,0,pc.ml!=NULL);
 			print_time(opts, "Built mlink_table%s", pc.ml ? "" : " (empty)");
 			if (pc.ml != NULL)
 			{
-				if (null_count == 0)
-					cross_mlink_prune(sent, pc.ml);
+				if (null_count == 0) {
+					int marked=cross_mlink_prune(sent, pc.ml);
+					lg_ap_observe(&pc,pc.ml,1,marked);
+				}
 				power_prune(sent, &pc, opts);
+				if (pc.lisp_failed) goto prune_end;
 			}
 		}
 	}
@@ -2222,7 +2397,7 @@ unsigned int pp_and_power_prune(Sentence sent, Tracon_sharing *ts,
 	 * as most of the times too few disjunct are deleted. */
 
 	/* Initialize tentative values. */
-	unsigned int min_nulls = sent->null_count;
+	min_nulls = sent->null_count;
 	bool parsing_to_be_done = true;
 
 	if (null_count == MAX_SENTENCE)
@@ -2239,7 +2414,147 @@ unsigned int pp_and_power_prune(Sentence sent, Tracon_sharing *ts,
 	if (parsing_to_be_done)
 		get_num_con_uc(sent, &pt, ncu);
 
+prune_end:
+ if(ts->native_id && !pc.native_storage && !pc.lisp_failed && !lg_kd_action(sent,ts,2))pc.lisp_failed=true;
+	free(pp_use_before);pp_use_before=NULL;
+	if (power_test_mode && !pc.lisp_failed && lg_kd_action(sent, ts, 6)) lg_dp_snapshot(sent, min_nulls, false);
+	if(kd_pc_callback)kd_pc_callback(&pc,ts,ml,2);
 	power_table_delete(&pt);
-
-	return min_nulls;
+	return pc.lisp_failed ? UINT_MAX : min_nulls;
 }
+
+/* Opaque field accessors: no pruning decisions live in these helpers. */
+#define DP_API(ret,name,args) link_public_api(ret) name args; ret name args
+DP_API(Sentence,lg_dp_sentence,(prune_context *p)) {return p->sent;}
+DP_API(int,lg_dp_bad_word,(void)) {return BAD_WORD;}
+DP_API(int,lg_dp_get,(prune_context *p,int field)) {
+ switch(field) {
+ case 0:return p->null_links; case 1:return p->null_words;
+ case 2:return p->islands_ok; case 3:return p->pass_number;
+ case 4:return p->always_parse; case 5:return p->N_changed;
+ case 6:return p->N_deleted[0]; case 7:return p->N_deleted[1];
+ case 8:return p->N_xlink; case 9:return p->power_cost;
+ case 10:return p->ml!=NULL; default:abort(); }
+}
+DP_API(void,lg_dp_set,(prune_context *p,int field,int value)) {
+ switch(field) {
+ case 1:p->null_words=value;break; case 3:p->pass_number=value;break;
+ case 5:p->N_changed=value;break; case 6:p->N_deleted[0]=value;break;
+ case 7:p->N_deleted[1]=value;break; case 8:p->N_xlink=value;break;
+ case 9:p->power_cost=value;break; default:abort(); }
+}
+DP_API(void,lg_dp_clear_mlink,(prune_context *p)) {p->ml=NULL;}
+DP_API(int,lg_dp_mlink,(prune_context *p,int w,int perjet,int dir)) {
+ return perjet ? p->ml[w].nw_perjet[dir] : p->ml[w].nw[dir];
+}
+DP_API(int,lg_dp_null_word,(prune_context *p,int w)) {return p->is_null_word[w];}
+DP_API(void,lg_dp_set_null_word,(prune_context *p,int w)) {p->is_null_word[w]=true;}
+DP_API(int,lg_dp_optional,(Sentence s,int w)) {return s->word[w].optional;}
+DP_API(Disjunct *,lg_dp_word,(Sentence s,int w)) {return s->word[w].d;}
+DP_API(void,lg_dp_set_word,(Sentence s,int w,Disjunct *d)) {s->word[w].d=d;}
+DP_API(Disjunct *,lg_dp_next,(Disjunct *d)) {return d->next;}
+DP_API(void,lg_dp_set_next,(Disjunct *d,Disjunct *next)) {d->next=next;}
+DP_API(Connector *,lg_dp_jet,(Disjunct *d,int dir)) {return dir ? d->right : d->left;}
+DP_API(void,lg_dp_free_category,(Disjunct *d)) {if(d->is_category) free(d->category);}
+DP_API(Connector *,lg_dp_cnext,(Connector *c)) {return c->next;}
+DP_API(const condesc_t *,lg_dp_desc,(Connector *c)) {return c->desc;}
+DP_API(int,lg_dp_cget,(Connector *c,int field)) {
+ switch(field) {
+ case 0:return c->nearest_word; case 1:return c->farthest_word;
+ case 2:return c->refcount; case 3:return c->prune_pass;
+ case 4:return c->multi; case 5:return c->shallow; default:abort(); }
+}
+DP_API(void,lg_dp_cset,(Connector *c,int field,int value)) {
+ switch(field) {
+ case 0:c->nearest_word=value;break; case 1:c->farthest_word=value;break;
+ case 2:c->refcount=value;break; case 3:c->prune_pass=value;break;
+ default:abort(); }
+}
+DP_API(C_list *,lg_dp_bucket,(prune_context *p,int w,int dir,Connector *c)) {
+ C_list **e=get_power_table_entry(p->pt->table_size[dir][w],p->pt->table[dir][w],c);
+ return e ? *e : NULL;
+}
+DP_API(C_list *,lg_dp_bnext,(C_list *b)) {return b->next;}
+DP_API(Connector *,lg_dp_bcon,(C_list *b)) {return b->c;}
+DP_API(void,lg_dp_clean,(prune_context *p,int w,int dir)) {
+ clean_table(p->pt->table_size[dir][w],p->pt->table[dir][w]);
+}
+#undef DP_API
+
+/* An exact ordered snapshot taken before packed storage is released.
+ * It includes connector reference counts, bounds and sharing IDs. */
+static void lg_dp_snapshot(Sentence s,unsigned int min_nulls,bool failed)
+{
+ if(!power_trace) return;
+ append_string(power_trace,"result %u failed=%d\n",min_nulls,failed);
+ for(WordIdx w=0;w<s->length;w++) {
+  append_string(power_trace,"word %zu optional=%d\n",(size_t)w,s->word[w].optional);
+  for(Disjunct *d=s->word[w].d;d;d=d->next) {
+   if(d->is_category) append_string(power_trace," category %u",d->num_categories);
+   else {uint32_t cost;memcpy(&cost,&d->cost,sizeof(cost));
+    append_string(power_trace," %s cost=%08x",d->word_string,cost);}
+   for(int dir=0;dir<2;dir++) {
+    append_string(power_trace," %c[",dir ? 'R' : 'L');
+    for(Connector *c=dir?d->right:d->left;c;c=c->next)
+     append_string(power_trace,"%s:%u:%u:%d:%u:%d:%d:%d;",c->desc->more->string,
+       c->nearest_word,c->farthest_word,c->refcount,c->prune_pass,
+       c->multi,c->shallow,c->tracon_id);
+    dyn_strcat(power_trace,"]");
+   }
+   dyn_strcat(power_trace,"\n");
+  }
+ }
+}
+
+/* Field access and C oracles for L-2.8. */
+#define AP_API(ret,name,args) link_public_api(ret) name args; ret name args
+AP_API(int,lg_ap_power,(prune_context *p,Parse_Options o)) {return power_prune(p->sent,p,o);}
+AP_API(int,lg_ap_no_mlink,(void)) {return !!test_enabled("no-mlink");}
+AP_API(int,lg_ap_null_count,(prune_context *p)) {return p->sent->null_count;}
+AP_API(void,lg_ap_counts_needed,(prune_context *p,int needed)) {p->counts_needed=!!needed;}
+AP_API(void,lg_ap_set_mlink,(prune_context *p,mlink_table *ml,int active)) {p->ml=active?ml:NULL;}
+AP_API(int,lg_ap_mget,(mlink_table *ml,int w,int field,int dir)) {
+ switch(field) {case 0:return ml[w].nw[dir];case 1:return ml[w].nw_perjet[dir];
+ case 2:return ml[w].nw_unidir[dir];case 3:return ml[w].fw[dir];default:abort();}
+}
+AP_API(void,lg_ap_mset,(mlink_table *ml,int w,int field,int dir,int v)) {
+ switch(field) {case 0:ml[w].nw[dir]=v;break;case 1:ml[w].nw_perjet[dir]=v;break;
+ case 2:ml[w].nw_unidir[dir]=v;break;case 3:ml[w].fw[dir]=v;break;default:abort();}
+}
+AP_API(void,lg_ap_set_jet,(Disjunct *d,int dir,Connector *c)) {if(dir)d->right=c;else d->left=c;}
+AP_API(Connector *,lg_ap_bad_connector,(void)) {return &mandatory_bad_connector;}
+AP_API(int,lg_ap_pp_enabled,(Sentence s,Parse_Options o)) {return s->postprocessor && o->perform_pp_prune;}
+AP_API(int,lg_ap_tracon_count,(Tracon_sharing *ts,int dir)) {
+ return ts->tracon_list ? (int)ts->tracon_list->entries[dir] : -1;
+}
+AP_API(Connector *,lg_ap_tracon,(Tracon_sharing *ts,int dir,int i)) {return get_tracon(ts,dir,i);}
+AP_API(const char *,lg_ap_name,(Connector *c)) {return connector_string(c);}
+AP_API(int,lg_ap_rule_count,(Sentence s)) {pp_knowledge *k=ap_knowledge(s);return k?k->n_contains_one_rules:0;}
+AP_API(const char *,lg_ap_selector,(Sentence s,int i)) {pp_knowledge *k=ap_knowledge(s);return pp_rules_materialize(k)?k->contains_one_rules[i].selector:NULL;}
+AP_API(int,lg_ap_wild,(Sentence s,int i)) {pp_knowledge *k=ap_knowledge(s);return pp_rules_materialize(k)?k->contains_one_rules[i].selector_has_wildcard:0;}
+AP_API(int,lg_ap_rule_use,(Sentence s,int i)) {if(!pp_rule_use_add(ap_knowledge(s),0,i)){s->lisp_post_process_error=true;return -1;}return 0;}
+AP_API(pp_linkset *,lg_ap_criteria,(Sentence s,int i)) {pp_knowledge *k=ap_knowledge(s);return pp_rules_materialize(k)?k->contains_one_rules[i].link_set:NULL;}
+AP_API(int,lg_ap_ls_size,(pp_linkset *ls)) {return ls->hash_table_size;}
+AP_API(pp_linkset_node *,lg_ap_ls_head,(pp_linkset *ls,int h)) {return ls->hash_table[h];}
+AP_API(pp_linkset_node *,lg_ap_ls_next,(pp_linkset_node *p)) {return p->next;}
+AP_API(const char *,lg_ap_ls_string,(pp_linkset_node *p)) {return p->str;}
+AP_API(int,lg_ap_match_oracle,(const char *s,const char *t)) {return post_process_match(s,t);}
+AP_API(int,lg_ap_form_oracle,(const char *s,const char *t,int pos)) {return can_form_link(s,t,s+pos);}
+AP_API(const char *,lg_ap_desc_name,(condesc_t *d)) {return d->more->string;}
+AP_API(const char *,lg_ap_intersect_oracle,(Sentence s,condesc_t *a,condesc_t *b)) {
+ Connector ca={.desc=a},cb={.desc=b};return intersect_strings(s->string_set,&ca,&cb);
+}
+#undef AP_API
+
+/* Native pruning import/export primitives. No pruning decisions here. */
+#define KP_API(t,n,a) link_public_api(t) n a;t n a
+KP_API(unsigned int,lg_kp_size,(prune_context *p,int dir,unsigned int w)){return p->pt->table_size[dir][w];}
+KP_API(C_list *,lg_kp_head,(prune_context *p,int dir,unsigned int w,unsigned int h)){return p->pt->table[dir][w][h];}
+KP_API(void,lg_kp_fill,(prune_context *p,int field,int value)){
+ switch(field){case 0:p->null_links=value;break;case 2:p->islands_ok=value;break;case 4:p->always_parse=value;break;case 10:p->ml=value?p->native_ml:NULL;break;case 11:p->counts_needed=value;break;default:lg_dp_set(p,field,value);}
+}
+KP_API(void,lg_kp_null,(prune_context *p,unsigned int w,int value)){p->is_null_word[w]=value;}
+KP_API(void,lg_kp_ml,(prune_context *p,unsigned int w,int field,int dir,int value)){lg_ap_mset(p->native_ml,w,field,dir,value);}
+KP_API(void,lg_kp_count,(prune_context *p,unsigned int w,int dir,unsigned int value)){p->native_ncu[dir][w]=value;}
+KP_API(int,lg_kp_tracing,(void)){return power_test_mode;}
+KP_API(unsigned int,lg_kp_records,(prune_context *p)){return p->pt->memory_pool?(unsigned int)pool_num_elements_issued(p->pt->memory_pool):0;}
