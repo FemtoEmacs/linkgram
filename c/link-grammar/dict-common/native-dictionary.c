@@ -82,10 +82,10 @@ ND_API(float,lg_nd_cost,(Exp *e)) { return e->cost; }
 ND_API(void *,lg_nd_edge,(Exp *e,int field))
 { return field==0 ? (void *) e->operand_next : field==1 ? (void *)e->operand_first : (void *)e->condesc; }
 ND_API(Exp *,lg_nd_new_view,(Dictionary d)) { Exp *e=pool_alloc(d->Exp_pool); memset(e,0,sizeof(*e)); return e; }
-ND_API(void,lg_nd_fill,(Exp *e,unsigned int type,unsigned int pos,unsigned int tag,unsigned int id,unsigned int far,float cost,void *first,Exp *next))
+ND_API(void,lg_nd_fill,(Exp *e,unsigned int type,unsigned int pos,unsigned int tag,unsigned int id,unsigned int farthest,float cost,void *first,Exp *next))
 {
  e->type=type; e->pos=pos; e->cost=cost;
- if (type==CONNECTOR_type) { e->multi=tag; e->dir=id; e->farthest_word=far; e->condesc=first; }
+ if (type==CONNECTOR_type) { e->multi=tag; e->dir=id; e->farthest_word=farthest; e->condesc=first; }
  else { e->tag_type=tag; e->tag_id=id; e->operand_first=first; }
  e->operand_next=next;
 }

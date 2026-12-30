@@ -169,10 +169,10 @@ check-rules: all
 	$(SBCL) $(SBCL_FLAGS) --script scripts/check-rules.lisp
 
 # Windows headers define near and far as empty compatibility macros.
-# Compile this API with the same macros on every platform.
+# Compile all C sources with the same macros on every platform.
 .PHONY: check-windows-macros
 check-windows-macros:
-	$(CC) $(CFLAGS) $(LG_CFLAGS) -Dnear= -Dfar= -fsyntax-only c/link-grammar/native-disjunct-data.c
+	$(CC) $(CFLAGS) $(LG_CFLAGS) -Dnear= -Dfar= -fsyntax-only $(SRCS)
 
 check: all check-rules check-windows-macros
 	$(SBCL) $(SBCL_FLAGS) --script tests/ppcre-tests.lisp
