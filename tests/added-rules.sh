@@ -13,6 +13,8 @@ failed=0
 run() { "$program" "$@" 2>"$work/errors" | tr -d '\r'; }
 parses() { printf '%s\n' "$1" | run | sed -n 's/^(.*) \([0-9][0-9]*\) ; ()$/\1/p'; }
 is() { if [ "$2" = "$3" ]; then echo "added rules: $1: ok"; else echo "added rules: FAIL $1: wanted $2, got $3"; failed=1; fi; }
+# is the rules file as it was copied?  In the shell: MSYS2 has no cmp
+unchanged() { [ "$(cat "$work/before"; echo .)" = "$(cat "$LINKGRAM_RULES"; echo .)" ]; }
 verdict() { n=$(parses "$1"); if [ "${n:-0}" -gt 0 ]; then echo accepted; else echo rejected; fi; }
 # rule K offered for a sentence, as --add-rule reads it (bars and \ removed)
 offered() { printf '%s\n' "$1" | run --suggest | grep '^(|link-rule| ' | sed -n "$2p" | sed 's/.* |\((.*)\)|)$/\1/; s/\\\\/\\/g'; }
@@ -65,7 +67,7 @@ is 'sentence: another' rejected "$(verdict 'The the dog sleep.')"
 cp "$LINKGRAM_RULES" "$work/before"
 for bad in '(like "x")' '(sentence 5)' '(sentence #.(error "evaluated"))' 'nonsense' '(sentence "a" . "b")' ''; do
 	printf '%s\n' "$bad" | run --add-rule > /dev/null
-	cmp -s "$work/before" "$LINKGRAM_RULES" || { echo "added rules: FAIL $bad changed the file"; failed=1; }
+	unchanged || { echo "added rules: FAIL $bad changed the file"; failed=1; }
 done
 echo 'added rules: what is no rule is refused: ok'
 printf '(sentence "unfinished\n' >> "$LINKGRAM_RULES"
@@ -73,6 +75,6 @@ cp "$LINKGRAM_RULES" "$work/before"
 is 'a damaged file: checking goes on' accepted "$(verdict 'These tools help me write.')"
 grep -q 'the added rules are not used' "$work/errors" || { echo 'added rules: FAIL a damaged file is not mentioned'; failed=1; }
 printf '(sentence "One more.")\n' | run --add-rule > /dev/null
-if cmp -s "$work/before" "$LINKGRAM_RULES"; then echo 'added rules: a damaged file is not written over: ok'
+if unchanged; then echo 'added rules: a damaged file is not written over: ok'
 else echo 'added rules: FAIL a damaged file was written over'; failed=1; fi
 exit $failed
