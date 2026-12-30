@@ -78,8 +78,8 @@ API(void,lg_kd_new_view,(Sentence s,Tracon_sharing *t))
 }
 API(void,lg_kd_fill_d,(Sentence s,Disjunct *d,Disjunct *next,Connector *left,Connector *right,gword_set *gs,const char *text,float cost))
 {d->next=next;d->left=left;d->right=right;d->originating_gword=gs;d->is_category=false;d->word_string=string_set_add(text,s->dict->string_set);d->cost=cost;}
-API(void,lg_kd_fill_c,(Connector *c,Connector *next,condesc_t *desc,int near,int far,int refs,int pass,int multi,int shallow,int id,int pos))
-{c->next=next;c->desc=desc;c->nearest_word=near;c->farthest_word=far;c->refcount=refs;c->prune_pass=pass;c->multi=multi;c->shallow=shallow;c->tracon_id=id;c->exp_pos=pos;}
+API(void,lg_kd_fill_c,(Connector *c,Connector *next,condesc_t *desc,int nearest,int farthest,int refs,int pass,int multi,int shallow,int id,int pos))
+{c->next=next;c->desc=desc;c->nearest_word=nearest;c->farthest_word=farthest;c->refcount=refs;c->prune_pass=pass;c->multi=multi;c->shallow=shallow;c->tracon_id=id;c->exp_pos=pos;}
 API(void,lg_kd_fill_origin,(Connector *c,gword_set *g)){c->originating_gword=g;}
 /* Origin views are immutable C wordgraph sets; newly changed sets join the
  * wordgraph's existing allocation chain and are freed with that graph. */
