@@ -205,7 +205,7 @@
         ((6 7) (when (= op 7) (setf (so-resource-expired r) (plusp (%so-resource-flag view 0)) (so-resource-exhausted r) (plusp (%so-resource-flag view 1)) (so-resource-space r) (%so-resource-space view))) (setf (so-resource-created r) (%so-resource-time view 0) (so-resource-last r) (%so-resource-time view 1)
                  (so-resource-start r) (%so-resource-time view 2) (so-resource-cumulative r) (%so-resource-time view 3)) 0)
         (t (error "Unknown native resource operation"))))))
-(defsap parse-options-repeatable "parse_options_get_repeatable_rand" sb-alien:int (o :sap))
+(defsap parse-options-repeatable "parse_options_get_repeatable_rand" sb-alien:unsigned-char (o :sap))
 (defun so-split (s o)
   (%so-rand-failed 1)
   (let ((owner (so-sentence-for s)))

@@ -16,7 +16,7 @@
 (defsap %ss-short-set "parse_options_set_short_length" sb-alien:void (o :sap) (n sb-alien:int))
 (defsap %ss-time-get "parse_options_get_max_parse_time" sb-alien:int (o :sap))
 (defsap %ss-mem-set "parse_options_set_max_memory" sb-alien:void (o :sap) (n sb-alien:int))
-(defsap %ss-exhausted "parse_options_resources_exhausted" sb-alien:int (o :sap))
+(defsap %ss-exhausted "parse_options_resources_exhausted" sb-alien:unsigned-char (o :sap))
 (defsap %ss-reset "parse_options_reset_resources" sb-alien:void (o :sap))
 (defsap %ss-length "sentence_length" sb-alien:int (s :sap))
 (defsap %ss-count "sentence_num_valid_linkages" sb-alien:int (s :sap))

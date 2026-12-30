@@ -196,7 +196,21 @@ check-ffi-symbols: all
 check-dictionary-paths: all
 	$(SBCL) $(SBCL_FLAGS) --script tests/dictionary-paths-test.lisp
 
-check: all check-windows-macros check-c-boundary check-ffi-symbols check-dictionary-paths check-rules
+.PHONY: check-pp-rules
+check-pp-rules: all
+	$(SBCL) $(SBCL_FLAGS) --script tests/pp-rules-test.lisp
+
+# The tests that only a release reaches (they were the last) come first: a
+# fault of one system shows in minutes, not after the hour of comparisons.
+check: all check-windows-macros check-c-boundary check-ffi-symbols check-dictionary-paths check-pp-rules check-rules
+	$(SBCL) $(SBCL_FLAGS) --script tests/post-process-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/constituents-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/storage-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/judge-test.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/rhetorical-that.lisp
+	$(SBCL) $(SBCL_FLAGS) --script tests/diagnostics.lisp
+	sh tests/rasp-format.sh
+	sh tests/added-rules.sh
 	$(SBCL) $(SBCL_FLAGS) --script tests/ppcre-tests.lisp
 	$(SBCL) $(SBCL_FLAGS) --script tests/regex-vs-pcre2.lisp
 	$(SBCL) $(SBCL_FLAGS) --script tests/dict-test.lisp
@@ -235,15 +249,6 @@ check: all check-windows-macros check-c-boundary check-ffi-symbols check-diction
 	$(SBCL) $(SBCL_FLAGS) --script tests/extract-links-test.lisp
 	$(SBCL) $(SBCL_FLAGS) --script tests/pp-lexer-test.lisp
 	$(SBCL) $(SBCL_FLAGS) --script tests/pp-starts-test.lisp
-	$(SBCL) $(SBCL_FLAGS) --script tests/pp-rules-test.lisp
-	$(SBCL) $(SBCL_FLAGS) --script tests/post-process-test.lisp
-	$(SBCL) $(SBCL_FLAGS) --script tests/constituents-test.lisp
-	$(SBCL) $(SBCL_FLAGS) --script tests/storage-test.lisp
-	$(SBCL) $(SBCL_FLAGS) --script tests/judge-test.lisp
-	$(SBCL) $(SBCL_FLAGS) --script tests/rhetorical-that.lisp
-	$(SBCL) $(SBCL_FLAGS) --script tests/diagnostics.lisp
-	sh tests/rasp-format.sh
-	sh tests/added-rules.sh
 
 clean:
 	rm -rf build

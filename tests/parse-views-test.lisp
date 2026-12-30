@@ -14,7 +14,7 @@
 ;; sentence (tests/lisp-sentence-test.lisp)
 (setf *lisp-sentence-parse* nil)
 (defsap %pvt-disjunct-str "linkage_get_disjunct_str" sb-sys:system-area-pointer (l :sap) (w sb-alien:int))
-(defsap %pvt-disjunct-cost "linkage_get_disjunct_cost" sb-alien:double (l :sap) (w sb-alien:int))
+(defsap %pvt-disjunct-cost "linkage_get_disjunct_cost" sb-alien:single-float (l :sap) (w sb-alien:int))
 (defsap %pvt-llabel "linkage_get_link_llabel" sb-sys:system-area-pointer (l :sap) (i sb-alien:int))
 (defsap %pvt-rlabel "linkage_get_link_rlabel" sb-sys:system-area-pointer (l :sap) (i sb-alien:int))
 (defsap %pvt-diagram "linkage_print_diagram" sb-sys:system-area-pointer (l :sap) (walls sb-alien:int) (width sb-alien:unsigned-long))

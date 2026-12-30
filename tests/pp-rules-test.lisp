@@ -9,8 +9,9 @@
 (defsap %pr-records "lg_pr_records" sb-alien:unsigned-int (k :sap))
 (defsap %pr-materialize "lg_pr_materialize" sb-alien:int (k :sap))
 (defsap %pr-raw-set "lg_pr_raw_set" sb-sys:system-area-pointer (k :sap) (g sb-alien:int))
-(defsap %pr-match "pp_linkset_match" sb-alien:boolean (set :sap) (text utf8))
-(defsap %pr-match-bw "pp_linkset_match_bw" sb-alien:boolean (set :sap) (text utf8))
+;; C bool returns one byte; SBCL BOOLEAN reads a whole machine word.
+(defsap %pr-match "pp_linkset_match" sb-alien:unsigned-char (set :sap) (text utf8))
+(defsap %pr-match-bw "pp_linkset_match_bw" sb-alien:unsigned-char (set :sap) (text utf8))
 (defsap %pr-delete-dict "dictionary_delete" sb-alien:void (d :sap))
 (defsap %pr-delete-options "parse_options_delete" sb-alien:void (o :sap))
 (defvar *pr-checks* 0)
@@ -80,8 +81,8 @@
                 (pr-check (string= "M*" (c-string (%pd-rule-string p 0 0 0))) "C view reads native selector")
                 (loop for set across sets for g from 0 for c = (%pr-raw-set k g) do
                   (dolist (name '("M" "Mx" "Mxa" "dM" "S" "Saa" "S#a" "dS" "X" "Xx" "R" "Rz" "C" "I" "L"))
-                    (pr-check (eq (not (null (pd-in-set name set))) (not (null (%pr-match c name)))) (list :forward g name))
-                    (pr-check (eq (not (null (pd-in-set name set t))) (not (null (%pr-match-bw c name)))) (list :backward g name))))))
+                    (pr-check (eq (not (null (pd-in-set name set))) (not (zerop (%pr-match c name)))) (list :forward g name))
+                    (pr-check (eq (not (null (pd-in-set name set t))) (not (zerop (%pr-match-bw c name)))) (list :backward g name))))))
           (%pr-free-processor p) (%pr-close k))
         weak))
 (install-post-process)
