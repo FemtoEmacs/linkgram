@@ -1,5 +1,6 @@
 ;;;; L-2.14m: rule families and dictionary link sets are native owners.
 (load (merge-pathnames "../src/lg.lisp" *load-truename*))
+(load (merge-pathnames "platform.lisp" *load-truename*))
 (in-package #:linkgram)
 (defsap %pr-open "pp_knowledge_open" sb-sys:system-area-pointer (path utf8))
 (defsap %pr-close "pp_knowledge_close" sb-alien:void (k :sap))
@@ -14,7 +15,7 @@
 (defsap %pr-delete-options "parse_options_delete" sb-alien:void (o :sap))
 (defvar *pr-checks* 0)
 (defun pr-check (ok message) (incf *pr-checks*) (unless ok (error "Native rules: ~A" message)))
-(defparameter *pr-file* (format nil "/tmp/linkgram-rules-~D-~D.txt" (get-universal-time) (random 1000000)))
+(defparameter *pr-file* (test-temp-file (format nil "linkgram-rules-~D-~D.txt" (get-universal-time) (random 1000000))))
 (defun pr-write (text) (with-open-file (out *pr-file* :direction :output :if-exists :supersede :external-format :utf-8) (write-string text out)))
 (defun pr-c-members (set)
   (unless (null-sap set)

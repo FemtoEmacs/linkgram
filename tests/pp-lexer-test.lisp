@@ -1,5 +1,6 @@
 ;;;; L-2.14g: exact C lexer behavior and native ownership of knowledge tokens.
 (load (merge-pathnames "../src/lg.lisp" *load-truename*))
+(load (merge-pathnames "platform.lisp" *load-truename*))
 (in-package #:linkgram)
 (defsap %pk-test-open "lg_pk_test_open" sb-sys:system-area-pointer (path utf8) (native sb-alien:int))
 (defsap %pk-close "pp_lexer_close" sb-alien:void (lt :sap))
@@ -23,7 +24,7 @@
 (defvar *pk-checks* 0)
 (defun pk-check (ok message) (incf *pk-checks*) (unless ok (error "Knowledge lexer: ~A" message)))
 (install-post-process)
-(defparameter *pk-test-file* (format nil "/tmp/linkgram-pk-~D-~D.txt" (get-universal-time) (get-internal-real-time)))
+(defparameter *pk-test-file* (test-temp-file (format nil "linkgram-pk-~D-~D.txt" (get-universal-time) (get-internal-real-time))))
 (defun pk-write-case (text)
   (with-open-file (out *pk-test-file* :direction :output :if-exists :supersede :external-format :utf-8) (write-string text out)))
 (defun pk-snapshot (path native)

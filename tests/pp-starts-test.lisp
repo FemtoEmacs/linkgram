@@ -1,5 +1,6 @@
 ;;;; L-2.14h: native starting-link/domain definitions and bounded-start sets.
 (load (merge-pathnames "../src/lg.lisp" *load-truename*))
+(load (merge-pathnames "platform.lisp" *load-truename*))
 (in-package #:linkgram)
 ;; L-2.16e: this test checks the parse that a C sentence drives (the
 ;; components through C's entry points), not PARSE's sentence with no C
@@ -16,7 +17,7 @@
 (defsap %ps-free-processor "post_process_free" sb-alien:void (p :sap))
 (defvar *ps-checks* 0)
 (defun ps-check (ok message) (incf *ps-checks*) (unless ok (error "Native starting maps: ~A" message)))
-(defparameter *ps-file* (format nil "/tmp/linkgram-starts-~D-~D.txt" (get-universal-time) (get-internal-real-time)))
+(defparameter *ps-file* (test-temp-file (format nil "linkgram-starts-~D-~D.txt" (get-universal-time) (get-internal-real-time))))
 (defun ps-write (text)
   (with-open-file (out *ps-file* :direction :output :if-exists :supersede :external-format :utf-8) (write-string text out)))
 (defun ps-c-set (p)

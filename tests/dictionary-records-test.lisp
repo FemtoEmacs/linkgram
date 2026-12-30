@@ -7,6 +7,7 @@
 ;;;; nodes; results are the same with the switch on and off; a failure while
 ;;;; the files are read, or in C's copy, fails and leaves nothing behind.
 (load (merge-pathnames "../src/lg.lisp" *load-truename*))
+(load (merge-pathnames "platform.lisp" *load-truename*))
 (in-package #:linkgram)
 (defsap %drt-delete "dictionary_delete" sb-alien:void (d :sap))
 (defsap %drt-options-delete "parse_options_delete" sb-alien:void (o :sap))
@@ -109,14 +110,13 @@
   (drt-check (zerop (hash-table-count *native-dictionaries*)) "Nothing kept of the failed one"))
 ;; found-from-another-folder: C finds the dictionary as ./en from the current
 ;; folder, which is not the one Lisp started in; the word files are there
-(sb-alien:define-alien-routine ("chdir" %drt-chdir) sb-alien:int (path sb-alien:c-string))
 (let ((made *dr-dictionaries*))
   (unwind-protect
-       (progn (%drt-chdir (namestring (merge-pathnames "data/" *root*)))
+       (progn (test-change-directory (namestring (merge-pathnames "data/" *root*)))
               (let ((d (%dictionary-create "en")))
                 (drt-check (not (null-sap d)) "The dictionary opens from its own folder")
                 (%drt-delete d)))
-    (%drt-chdir (namestring *root*)))
+    (test-change-directory (namestring *root*)))
   (drt-check (= (1+ made) *dr-dictionaries*) "Its words are made in Lisp"))
 (drt-check (null *dictionary-storage-errors*) "No storage errors")
 (format t "PASS dictionary-records: ~D checks; no C nodes, costs, entries, descriptors, parses and failures~%" *drt-checks*)

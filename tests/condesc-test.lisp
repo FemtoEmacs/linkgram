@@ -13,6 +13,7 @@
 ;;;; easy_match_desc(), parses with both setups, the records the parser
 ;;;; keeps, and a failed setup.
 (load (merge-pathnames "../src/lg.lisp" *load-truename*))
+(load (merge-pathnames "platform.lisp" *load-truename*))
 (in-package #:linkgram)
 ;; L-2.16e: this test checks the parse that a C sentence drives (the
 ;; components through C's entry points), not PARSE's sentence with no C
@@ -46,14 +47,13 @@
                 :external-format :utf-8))
     folder))
 
-(sb-alien:define-alien-routine ("chdir" %cdt-chdir) sb-alien:int (path sb-alien:c-string))
 (defun cdt-open (data lisp)
   "Open the dictionary of DATA from within DATA: C looks for it in the
 current folder before the data folder it was given."
   (let ((*lisp-condesc* lisp))
     (unwind-protect
-         (progn (%cdt-chdir (namestring (truename data))) (open-dictionary data))
-      (%cdt-chdir (namestring *root*)))
+         (progn (test-change-directory (namestring (truename data))) (open-dictionary data))
+      (test-change-directory (namestring *root*)))
     (cons *dictionary* *options*)))
 (defun cdt-close (pair)
   (let ((d (car pair)))
