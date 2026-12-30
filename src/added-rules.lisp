@@ -109,6 +109,8 @@ full disk leaves the old rules."
       (format out ";;; them when it starts: no make is needed.  To take one away, press C-x a~%")
       (format out ";;; on a sentence it accepts, or delete its line.~%")
       (dolist (r rules) (write-line (rule-text r) out)))
+    ;; Windows may refuse to rename over a file that is there
+    #+win32 (when (probe-file path) (delete-file path))
     (rename-file new path)
     (setf *rules* rules)))
 

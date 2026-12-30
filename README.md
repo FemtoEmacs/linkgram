@@ -148,6 +148,13 @@ million), the linkages' C copies (`native-linkage-data.c`, 0.24 million).
 
 ### The steps
 
+Two faults that only one system showed (30 December 2026), checked first by
+`make check-c-boundary`. Intel Macs: SBCL calls C with the processor's
+floating-point traps on, and clang, not told so, converted unused parts of a
+register and stopped the program; the C files are now compiled with
+`-ftrapping-math`. Windows: `lg_mbrtowc()` accepted malformed UTF-8, which
+Unix refuses; it now refuses it too.
+
 L-2.17j (add link: rules the user adds). `build/linkgram-rasp --suggest`
 lists the rules that would make a rejected sentence acceptable, and
 `--add-rule` and `--remove-rule` change the user's own file,

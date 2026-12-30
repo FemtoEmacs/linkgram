@@ -210,6 +210,7 @@ char* strtok_r(char *str, const char *delim, char **nextp)
 size_t lg_mbrtowc(wchar_t *pwc, const char *s, size_t n, mbstate_t *ps)
 {
 	int nb, nb2;
+	wchar_t wc[2];
 
 	if (NULL == s) return 0;
 	if (0 == n) return -2;
@@ -218,9 +219,16 @@ size_t lg_mbrtowc(wchar_t *pwc, const char *s, size_t n, mbstate_t *ps)
 	nb = utf8_charlen(s);
 	if (0 == nb) return 0;
 	if (0 > nb) return nb;
-	nb2 = MultiByteToWideChar(CP_UTF8, 0, s, nb, NULL, 0);
-	nb2 = MultiByteToWideChar(CP_UTF8, 0, s, nb, pwc, nb2);
+	/* linkgram: malformed bytes are an error, as with Unix's mbrtowc().
+	 * Without MB_ERR_INVALID_CHARS Windows converts them to U+FFFD, and the
+	 * tokenizer went on with a word that is not UTF-8. A character cut off
+	 * by the end of the string is found first, so nothing is read past it. */
+	for (int i = 1; i < nb; i++)
+		if (0x80 != (s[i] & 0xC0)) return (size_t)-1;
+	/* A character beyond U+FFFF is two wchar_t here, and *pwc only one. */
+	nb2 = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, nb, wc, 2);
 	if (0 == nb2) return (size_t)-1;
+	*pwc = wc[0];
 	return nb;
 }
 

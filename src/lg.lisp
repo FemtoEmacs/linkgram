@@ -168,10 +168,13 @@ patterns itself (src/tokenize.lisp, L-2.15i).")
 ;; DEREF had its type resolved at run time, through SBCL's interpreter, and
 ;; cost 80% of this callback (L-2.14o).
 (sb-alien::define-alien-callable lg-regex-match sb-alien:int
-    ((n sb-alien:int) (word utf8) (starts sb-sys:system-area-pointer) (ends sb-sys:system-area-pointer)
+    ((n sb-alien:int) (word sb-sys:system-area-pointer) (starts sb-sys:system-area-pointer) (ends sb-sys:system-area-pointer)
      (k sb-alien:int))
   (handler-case
-      (let ((scanner (aref *patterns* n)) (word (coerce word 'simple-string)))
+      ;; WORD is decoded here, under the handler: as a UTF8 argument, one that
+      ;; is not UTF-8 stopped the program before this body began
+      (let ((scanner (aref *patterns* n))
+            (word (coerce (sb-alien::c-string-to-string word :utf-8 'character) 'simple-string)))
         (declare (type function scanner) (type fixnum n k) (type simple-string word))
         (incf *regex-matches*)
         (multiple-value-bind (start end group-starts group-ends) (cl-ppcre:scan scanner word)

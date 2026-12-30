@@ -48,7 +48,11 @@ endif
 REGEX_FLAGS ?= -DHAVE_REGEX_H=1
 ALLOCATION_FLAGS ?= -DHAVE_ALIGNED_ALLOC=1 -DHAVE_POSIX_MEMALIGN=1 -DHAVE_ALLOCA_H=1 -DHAVE_ALLOCA=1
 CFLAGS ?= -O2
-LG_CFLAGS = -fPIC -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE $(LOCALE) \
+# SBCL calls C with the processor's floating-point traps on. -ftrapping-math
+# tells the compiler so: without it clang converts four numbers at once where
+# one is wanted, and what an unused one holds may stop the program ("invalid
+# operation", Intel Macs). It is GCC's default.
+LG_CFLAGS = -fPIC -std=c11 -ftrapping-math -D_DEFAULT_SOURCE -D_GNU_SOURCE $(LOCALE) \
   $(REGEX_FLAGS) -DHAVE_STRNDUP=1 -DHAVE_STRTOK_R=1 -DHAVE_ASPRINTF=1 \
   $(ALLOCATION_FLAGS) \
   -Drand_r=lg_rand_r -DTLS=_Thread_local -DHAVE_PTHREAD=1 -DDICTIONARY_DIR=\"/nonexistent\" \
@@ -136,7 +140,8 @@ build/obj/%.o: c/%.c
 	$(CC) $(CFLAGS) $(LG_CFLAGS) -c $< -o $@
 
 # Private structure changes must rebuild every C user of those structures.
-$(OBJS): $(wildcard c/*.h c/link-grammar/*.h c/link-grammar/*/*.h)
+# So must a change of the flags above.
+$(OBJS): Makefile $(wildcard c/*.h c/link-grammar/*.h c/link-grammar/*/*.h)
 
 $(LIB): $(OBJS)
 	$(CC) $(SHARED) -o $@ $(OBJS) -lpthread -lm $(PLATFORM_LIBS)
@@ -174,6 +179,15 @@ check-rules: all
 check-windows-macros:
 	$(CC) $(CFLAGS) $(LG_CFLAGS) -Dnear= -Dfar= -fsyntax-only $(SRCS)
 
+# C called with the traps on, and malformed UTF-8: two faults that only one
+# system showed, after half an hour of parser tests. Checked here first.
+.PHONY: check-c-boundary
+check-c-boundary: all
+	@mkdir -p build/tests
+	$(CC) $(CFLAGS) $(LG_CFLAGS) tests/c/boundary.c $(OBJS) -o build/tests/boundary -lpthread -lm $(PLATFORM_LIBS)
+	build/tests/boundary
+	$(SBCL) $(SBCL_FLAGS) --script tests/c-boundary-test.lisp
+
 .PHONY: check-ffi-symbols
 check-ffi-symbols: all
 	$(SBCL) $(SBCL_FLAGS) --script tests/ffi-symbols-test.lisp
@@ -182,7 +196,7 @@ check-ffi-symbols: all
 check-dictionary-paths: all
 	$(SBCL) $(SBCL_FLAGS) --script tests/dictionary-paths-test.lisp
 
-check: all check-windows-macros check-ffi-symbols check-dictionary-paths check-rules
+check: all check-windows-macros check-c-boundary check-ffi-symbols check-dictionary-paths check-rules
 	$(SBCL) $(SBCL_FLAGS) --script tests/ppcre-tests.lisp
 	$(SBCL) $(SBCL_FLAGS) --script tests/regex-vs-pcre2.lisp
 	$(SBCL) $(SBCL_FLAGS) --script tests/dict-test.lisp
