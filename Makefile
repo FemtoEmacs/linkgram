@@ -30,7 +30,7 @@ UNAME := $(shell uname -s)
 
 ifneq ($(filter MINGW% MSYS%,$(UNAME)),)
   LIB = build/liblinkgram.dll
-  SHARED = -shared
+  SHARED = -shared -Wl,--export-all-symbols
   LOCALE =
   REGEX_FLAGS = -DHAVE_TRE_REGEX_H=1
   PLATFORM_LIBS = -ltre
@@ -174,7 +174,11 @@ check-rules: all
 check-windows-macros:
 	$(CC) $(CFLAGS) $(LG_CFLAGS) -Dnear= -Dfar= -fsyntax-only $(SRCS)
 
-check: all check-rules check-windows-macros
+.PHONY: check-ffi-symbols
+check-ffi-symbols: all
+	$(SBCL) $(SBCL_FLAGS) --script tests/ffi-symbols-test.lisp
+
+check: all check-windows-macros check-ffi-symbols check-rules
 	$(SBCL) $(SBCL_FLAGS) --script tests/ppcre-tests.lisp
 	$(SBCL) $(SBCL_FLAGS) --script tests/regex-vs-pcre2.lisp
 	$(SBCL) $(SBCL_FLAGS) --script tests/dict-test.lisp

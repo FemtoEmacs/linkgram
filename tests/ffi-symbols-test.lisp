@@ -1,0 +1,30 @@
+;;;; Resolve every C function declared by Lisp before the long comparisons.
+;;;; Windows must export the internal C helpers as Unix libraries do.
+(load (merge-pathnames "../src/lg.lisp" *load-truename*))
+(in-package #:linkgram)
+(let ((names nil) (missing nil) (end (gensym "EOF")))
+  (labels ((collect-names (form)
+             (when (consp form)
+               (when (and (symbolp (car form))
+                          (member (symbol-name (car form))
+                                  '("DEFC" "DEFSAP") :test #'string=)
+                          (consp (cdr form)) (consp (cddr form))
+                          (symbolp (second form))
+                          (stringp (third form)))
+                 (pushnew (third form) names :test #'string=))
+               (collect-names (car form))
+               (collect-names (cdr form)))))
+    ;; These are the project's trusted source files, including #. constants.
+    (dolist (file (directory (merge-pathnames "src/*.lisp" *root*)))
+      (with-open-file (stream file :external-format :utf-8)
+        (loop for form = (read stream nil end)
+              until (eq form end) do (collect-names form)))))
+  (assert (member "resources_reset" names :test #'string=))
+  (dolist (name names)
+    (unless (handler-case (sb-sys:find-foreign-symbol-address name)
+              (error () nil))
+      (push name missing)))
+  (when missing
+    (error "C library does not export: ~{~A~^, ~}"
+           (sort missing #'string<)))
+  (format t "PASS ffi-symbols: ~D C functions resolve~%" (length names)))
