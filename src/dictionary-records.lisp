@@ -212,12 +212,14 @@ code of the character that makes the name invalid."
 
 (declaim (ftype (function (string) string) dr-absolute))
 (defun dr-absolute (path)
-  "PATH from the current folder, as C's fopen() takes it: Lisp would take
-a relative one from the folder it started in."
-  #+win32 path
-  #-win32 (if (and (plusp (length path)) (char= (char path 0) #\/))
-              path
-              (concatenate 'string (string-right-trim "/" (sb-unix:posix-getcwd)) "/" path)))
+  "PATH from the process folder, as C's fopen() takes it, even when
+Lisp's default pathname still names the folder it started in."
+  (let* ((cwd (sb-unix:posix-getcwd))
+         (base (string-right-trim #+win32 '(#\/ #\\) #-win32 "/" cwd))
+         (folder (sb-ext:parse-native-namestring
+                  (concatenate 'string base "/"))))
+    (sb-ext:native-namestring
+     (merge-pathnames (sb-ext:parse-native-namestring path) folder))))
 
 (declaim (ftype (function (string) (or null octets)) dr-file-octets))
 (defun dr-file-octets (name)

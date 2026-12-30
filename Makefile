@@ -178,7 +178,11 @@ check-windows-macros:
 check-ffi-symbols: all
 	$(SBCL) $(SBCL_FLAGS) --script tests/ffi-symbols-test.lisp
 
-check: all check-windows-macros check-ffi-symbols check-rules
+.PHONY: check-dictionary-paths
+check-dictionary-paths: all
+	$(SBCL) $(SBCL_FLAGS) --script tests/dictionary-paths-test.lisp
+
+check: all check-windows-macros check-ffi-symbols check-dictionary-paths check-rules
 	$(SBCL) $(SBCL_FLAGS) --script tests/ppcre-tests.lisp
 	$(SBCL) $(SBCL_FLAGS) --script tests/regex-vs-pcre2.lisp
 	$(SBCL) $(SBCL_FLAGS) --script tests/dict-test.lisp
